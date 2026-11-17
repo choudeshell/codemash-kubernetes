@@ -1,0 +1,26 @@
+# X07 trigger: meter M-0417 has a firmware fault and reports its register as "-E-" instead of a number.
+# The head-end forwards it like any other read. One message. That's all it takes.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bad-meter-read
+  namespace: practice-x07
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: publish
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - >-
+              wget -qO- --header 'Content-Type: application/json'
+              --post-data '{"meter": "M-0417", "class": "commercial", "kwh": "-E-", "interval": "15m"}'
+              http://queue:8080/publish && echo
+          resources:
+            limits: {cpu: 50m, memory: 16Mi}

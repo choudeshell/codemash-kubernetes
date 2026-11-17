@@ -1,0 +1,45 @@
+# FIX M10: one run at a time, and a hard ceiling on how long a run may take.
+#   concurrencyPolicy: Forbid      -> skip a scheduled run while the previous one is still going
+#                                     (Replace = kill the old run and start fresh; pick per job)
+#   activeDeadlineSeconds: 240     -> a hung run is killed after 4 minutes instead of living forever
+#   startingDeadlineSeconds: 30    -> if a run couldn't start within 30s of its slot, skip it
+#                                     rather than firing a burst of catch-up runs later
+# Forbid does NOT stop runs that are already active. Clean those up yourself:
+#   kubectl -n practice-m10 delete jobs --all
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tariff-sync
+  namespace: practice-m10
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 30
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          labels:
+            app: tariff-sync
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: sync
+              image: busybox:1.36
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "/scripts/sync.sh"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+          volumes:
+            - name: scripts
+              configMap:
+                name: tariff-sync

@@ -1,0 +1,57 @@
+# checkout v1: three healthy replicas, reading a DB password from a Secret.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: checkout-db
+  namespace: workshop
+type: Opaque
+stringData:
+  db-host: "postgres.internal"
+  db-password: "hunter2"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: workshop
+spec:
+  replicas: 3
+  progressDeadlineSeconds: 90
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1          # one extra pod at a time
+      maxUnavailable: 0    # never drop below 3 ready (safe! ...and why it hangs instead of failing)
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          env:
+            - name: PODINFO_UI_MESSAGE
+              value: "checkout v1"
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: checkout-db
+                  key: db-host
+          ports:
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi

@@ -1,0 +1,36 @@
+# FIX M04: the app declares what it actually needs. Explicit resources always win
+# over LimitRange defaults (defaults only fill in what's missing).
+# The LimitRange stays: it's a reasonable guardrail for things that forget.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tariff-loader
+  namespace: practice-m04
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tariff-loader
+  template:
+    metadata:
+      labels:
+        app: tariff-loader
+    spec:
+      containers:
+        - name: loader
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/loader.py"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 128Mi
+            limits:
+              memory: 192Mi    # measured ~120Mi working set + headroom
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: tariff-loader

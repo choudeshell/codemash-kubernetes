@@ -1,0 +1,11 @@
+# LAB 03: finance publishes the new tariff. You apply the ConfigMap. Nothing happens.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pricing-config
+  namespace: workshop
+data:
+  TARIFF_VERSION: "2026-Q1"
+  settings.yaml: |
+    tariff: 2026-Q1
+    currency: USD

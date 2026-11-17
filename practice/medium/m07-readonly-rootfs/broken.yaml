@@ -1,0 +1,71 @@
+# M07: security hardening landed. The pod now runs as a non-root user with a
+# read-only root filesystem (both good ideas). But the invoice renderer writes its
+# template cache to /var/cache/invoices and scratch PDFs to /tmp, and nobody gave it
+# anywhere writable to do that.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m07
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: invoice-renderer
+  namespace: practice-m07
+data:
+  render.py: |
+    import os, time
+    print("invoice-renderer starting as uid", os.getuid(), flush=True)
+    os.makedirs("/var/cache/invoices", exist_ok=True)
+    with open("/var/cache/invoices/templates.idx", "w") as f:
+        f.write("utility-standard,utility-commercial\n")
+    print("template cache ready", flush=True)
+    n = 0
+    while True:
+        n += 1
+        with open(f"/tmp/invoice-{n % 5}.pdf", "w") as f:
+            f.write("%PDF-1.4 fake invoice\n")
+        print(f"rendered invoice batch {n}", flush=True)
+        time.sleep(5)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-renderer
+  namespace: practice-m07
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-renderer
+  template:
+    metadata:
+      labels:
+        app: invoice-renderer
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001             # the image's default user is root, so pick a numeric non-root UID
+        runAsGroup: 10001
+      containers:
+        - name: renderer
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/render.py"]
+          securityContext:
+            readOnlyRootFilesystem: true      # <- every path not backed by a volume is now read-only
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+            # <- no writable volume for /var/cache/invoices or /tmp
+      volumes:
+        - name: app
+          configMap:
+            name: invoice-renderer

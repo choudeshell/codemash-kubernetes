@@ -1,0 +1,36 @@
+# FIX E11: quote every env value. EnvVar.value is a string, always.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e11
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rate-engine
+  namespace: practice-e11
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rate-engine
+  template:
+    metadata:
+      labels:
+        app: rate-engine
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: engine
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "echo rate-engine on port $PORT, time-of-use rates=$ENABLE_TOU_RATES; sleep 3600"]
+          env:
+            - name: PORT
+              value: "8080"              # quoted: a string
+            - name: ENABLE_TOU_RATES
+              value: "true"              # quoted: a string
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi

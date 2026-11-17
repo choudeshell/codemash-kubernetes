@@ -1,0 +1,69 @@
+# FIX M09: two changes.
+#   1. The app deletes each export after "uploading" it (the actual bug).
+#   2. Scratch space is an explicit emptyDir with a sizeLimit, so the budget for /tmp
+#      is visible in the manifest, and the ephemeral-storage limit covers it with room
+#      to spare. (emptyDir usage counts toward the pod's ephemeral-storage total.)
+# Evicted pods are NOT cleaned up automatically. Remove them yourself:
+#   kubectl -n practice-m09 delete pod --field-selector=status.phase==Failed
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: report-exporter
+  namespace: practice-m09
+data:
+  export.py: |
+    import os, time
+    print("report-exporter starting month-end run", flush=True)
+    n = 0
+    while True:
+        n += 1
+        path = f"/tmp/export-site-{n:04d}.csv"
+        with open(path, "wb") as f:
+            f.write(os.urandom(5 * 1024 * 1024))   # 5MB per site export
+        # ... upload to object storage would happen here ...
+        os.remove(path)                              # clean up after upload
+        print(f"exported site {n}: {path} uploaded and removed", flush=True)
+        time.sleep(2)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: report-exporter
+  namespace: practice-m09
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: report-exporter
+  template:
+    metadata:
+      labels:
+        app: report-exporter
+      annotations:
+        practice-m09/config: "cleanup-v1"   # template change => new pods pick up the new ConfigMap
+    spec:
+      containers:
+        - name: exporter
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/export.py"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+              ephemeral-storage: 20Mi
+            limits:
+              memory: 64Mi
+              ephemeral-storage: 100Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+            - name: scratch
+              mountPath: /tmp
+      volumes:
+        - name: app
+          configMap:
+            name: report-exporter
+        - name: scratch
+          emptyDir:
+            sizeLimit: 64Mi            # explicit budget for export scratch files

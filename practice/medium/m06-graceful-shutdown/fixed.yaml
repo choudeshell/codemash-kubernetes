@@ -1,0 +1,96 @@
+# FIX M06: make the shutdown sequence wait for the network to catch up.
+#   1. readinessProbe: new pods get traffic only once they actually answer.
+#   2. preStop sleep 5: when a pod is deleted, the kubelet runs preStop BEFORE SIGTERM.
+#      Those 5 seconds give the endpoints controller and kube-proxy time to stop routing here.
+#   3. On SIGTERM the app fails readiness and keeps serving for a few seconds (drains),
+#      then exits cleanly. Belt and braces: either 2 or 3 alone helps; together they're solid.
+#   terminationGracePeriodSeconds must cover preStop + drain (5 + 3 < 20).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-api
+  namespace: practice-m06
+data:
+  server.py: |
+    import http.server, signal, socket, threading, time
+
+    draining = False
+
+    def on_sigterm(signum, frame):
+        global draining
+        print(time.strftime("%H:%M:%S"), "SIGTERM received, draining for 3s", flush=True)
+        draining = True                 # /readyz starts failing; keep serving real requests
+        def stop():
+            time.sleep(3)
+            print(time.strftime("%H:%M:%S"), "drained, exiting", flush=True)
+            srv.shutdown()
+        threading.Thread(target=stop, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, on_sigterm)
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def do_GET(self):
+            if self.path == "/readyz":
+                self.send_response(503 if draining else 200)
+                self.send_header("Content-Length", "0"); self.end_headers(); return
+            time.sleep(0.02)
+            body = f"meter reads ok from {socket.gethostname()}\n".encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(body)))
+            if draining:
+                # tell keep-alive clients to reconnect (they'll land on a pod that isn't leaving)
+                self.send_header("Connection", "close"); self.close_connection = True
+            self.end_headers(); self.wfile.write(body)
+        def log_message(self, *a): pass
+
+    srv = http.server.ThreadingHTTPServer(("", 8080), H)
+    print(time.strftime("%H:%M:%S"), "meter-api listening on :8080", flush=True)
+    srv.serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-api
+  namespace: practice-m06
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: meter-api
+  template:
+    metadata:
+      labels:
+        app: meter-api
+      annotations:
+        practice-m06/config: "graceful-v1"   # template change => rollout picks up the new ConfigMap
+    spec:
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/server.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 1
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]   # wait for endpoint removal to propagate before SIGTERM
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: meter-api

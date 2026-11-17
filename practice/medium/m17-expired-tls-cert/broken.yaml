@@ -1,0 +1,136 @@
+# M17: the meter-gateway terminates TLS with a certificate from the internal
+# "Utility Billing Test CA". The ingest client verifies it (as it should). The cert was
+# issued a year ago. Nobody put a renewal reminder anywhere.
+#
+# Apply together with the CA and the (expired) server certificate:
+#   kubectl apply -f broken.yaml -f ca-configmap.yaml -f tls-expired.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m17
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-gateway-app
+  namespace: practice-m17
+data:
+  server.py: |
+    import http.server, ssl, subprocess, socket
+    CERT, KEY = "/tls/tls.crt", "/tls/tls.key"
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(CERT, KEY)                 # read ONCE, at startup
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers()
+            self.wfile.write(f"{socket.gethostname()}: meter reads accepted\n".encode())
+        def log_message(self, *a): pass
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", 8443), H)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    print("meter-gateway serving HTTPS on :8443 with", CERT, flush=True)
+    srv.serve_forever()
+  client.py: |
+    import ssl, time, urllib.request
+    URL = "https://meter-gateway.practice-m17.svc:443/"
+    ctx = ssl.create_default_context(cafile="/ca/ca.crt")   # trust the internal CA
+    while True:
+        try:
+            with urllib.request.urlopen(URL, context=ctx, timeout=3) as r:
+                print(f"{time.strftime('%T')} OK {r.read().decode().strip()}", flush=True)
+        except Exception as e:
+            print(f"{time.strftime('%T')} ERROR {URL}: {e}", flush=True)
+        time.sleep(5)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-gateway
+  namespace: practice-m17
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-gateway
+  template:
+    metadata:
+      labels:
+        app: meter-gateway
+    spec:
+      containers:
+        - name: gateway
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/server.py"]
+          ports:
+            - containerPort: 8443
+          resources:
+            requests:
+              cpu: 10m
+              memory: 24Mi
+            limits:
+              memory: 48Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+      volumes:
+        - name: app
+          configMap:
+            name: meter-gateway-app
+        - name: tls
+          secret:
+            secretName: meter-gateway-tls      # from tls-expired.yaml
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meter-gateway
+  namespace: practice-m17
+spec:
+  selector:
+    app: meter-gateway
+  ports:
+    - port: 443
+      targetPort: 8443
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-ingest-client
+  namespace: practice-m17
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-ingest-client
+  template:
+    metadata:
+      labels:
+        app: meter-ingest-client
+    spec:
+      containers:
+        - name: client
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/client.py"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 24Mi
+            limits:
+              memory: 48Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+            - name: ca
+              mountPath: /ca
+              readOnly: true
+      volumes:
+        - name: app
+          configMap:
+            name: meter-gateway-app
+        - name: ca
+          configMap:
+            name: billing-test-ca             # from ca-configmap.yaml

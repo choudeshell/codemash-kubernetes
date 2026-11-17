@@ -1,0 +1,29 @@
+# E10: the meter-archive operator adds a finalizer to every reader pod so it can
+# copy the pod's buffered readings to cold storage before the pod disappears.
+# The operator was uninstalled last week. Nothing will ever remove the finalizer,
+# so a deleted pod waits in Terminating forever.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e10
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: meter-reader-0
+  namespace: practice-e10
+  labels:
+    app: meter-reader
+  finalizers:
+    - example.com/meter-archive     # <- only a controller that no longer exists would remove this
+spec:
+  terminationGracePeriodSeconds: 2
+  containers:
+    - name: reader
+      image: busybox:1.36
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c", "echo reading meters for site 0042; sleep 3600"]
+      resources:
+        requests:
+          cpu: 5m
+          memory: 8Mi

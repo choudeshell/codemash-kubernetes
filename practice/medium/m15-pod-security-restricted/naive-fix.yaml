@@ -1,0 +1,47 @@
+# M15, attempt 2: add the four settings the PodSecurity error asked for.
+# Nothing else changes.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m15
+  labels:
+    pod-security.kubernetes.io/enforce: restricted        # reject non-compliant pods
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted           # also warn at apply time
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rates-api
+  namespace: practice-m15
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: rates-api
+  template:
+    metadata:
+      labels:
+        app: rates-api
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: podinfo
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi

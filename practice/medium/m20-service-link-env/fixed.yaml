@@ -1,0 +1,74 @@
+# M20 (fixed): turn off docker-link-style Service environment variables for this pod.
+# Nothing uses them (DNS is how pods find Services), and they collide with the app's config.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m20
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tariff
+  namespace: practice-m20
+data:
+  server.py: |
+    import http.server, os
+    port = int(os.environ.get("TARIFF_PORT", "8080"))      # "PREFIX_PORT" for the listen port
+    host = os.environ.get("TARIFF_HOST", "0.0.0.0")
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers()
+            self.wfile.write(b'{"tariff":"COM-TOU-2026","peak_rate":0.187,"offpeak_rate":0.094}\n')
+        def log_message(self, *a): pass
+    print(f"tariff service listening on {host}:{port}", flush=True)
+    http.server.HTTPServer((host, port), H).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tariff
+  namespace: practice-m20
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tariff
+  template:
+    metadata:
+      labels:
+        app: tariff
+    spec:
+      enableServiceLinks: false       # <- the fix: no <SVC>_PORT / <SVC>_SERVICE_HOST variables
+      containers:
+        - name: tariff
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/server.py"]
+          ports:
+            - containerPort: 8080
+          # no env: section. TARIFF_PORT is supposed to fall back to 8080.
+          resources:
+            requests:
+              cpu: 10m
+              memory: 24Mi
+            limits:
+              memory: 48Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: tariff
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tariff                # <- this name, plus a variable called TARIFF_PORT...
+  namespace: practice-m20
+spec:
+  selector:
+    app: tariff
+  ports:
+    - port: 80
+      targetPort: 8080

@@ -1,0 +1,58 @@
+# E09: nightly tariff import. One row in the utility's CSV says "TBD" instead of
+# a rate. The script crashes on it, every retry crashes the same way, and the Job gives up.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e09
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tariff-import
+  namespace: practice-e09
+data:
+  import_tariffs.py: |
+    import csv, sys
+    print("tariff-import: loading /app/tariffs.csv", flush=True)
+    total = 0
+    with open("/app/tariffs.csv") as f:
+        for row in csv.DictReader(f):
+            rate = float(row["rate_per_kwh"])   # blows up on anything that isn't a number
+            print(f"  {row['tariff_id']:<12} {row['utility']:<16} {rate:.4f} $/kWh")
+            total += 1
+    print(f"tariff-import: imported {total} tariffs", flush=True)
+  # <- row COM-DEM-03 has rate "TBD" (not a number). float("TBD") raises ValueError.
+  #    (A comment can't go on that line: inside a | block, # is just more data.)
+  tariffs.csv: |
+    tariff_id,utility,rate_per_kwh
+    RES-STD-01,Keystone Power,0.1412
+    COM-TOU-02,Keystone Power,0.1187
+    COM-DEM-03,Lakeshore Electric,TBD
+    IND-HV-04,Lakeshore Electric,0.0893
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tariff-import
+  namespace: practice-e09
+spec:
+  backoffLimit: 2              # 1 try + 2 retries, then the Job is marked Failed
+  template:
+    spec:
+      restartPolicy: Never     # a failed run leaves its pod behind, so you can read its logs
+      containers:
+        - name: import
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/import_tariffs.py"]
+          volumeMounts:
+            - name: app
+              mountPath: /app
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+      volumes:
+        - name: app
+          configMap:
+            name: tariff-import

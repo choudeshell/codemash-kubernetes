@@ -1,0 +1,44 @@
+# FIX E04: create the ConfigMap the Deployment refers to.
+# The kubelet keeps retrying, so the waiting pod starts on its own once this exists.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e04
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-poller-config
+  namespace: practice-e04
+data:
+  METER_API_URL: "http://meter-gateway.practice-e04:9898"
+  POLL_INTERVAL_SECONDS: "60"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-poller
+  namespace: practice-e04
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-poller
+  template:
+    metadata:
+      labels:
+        app: meter-poller
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: poller
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "echo polling $METER_API_URL every ${POLL_INTERVAL_SECONDS}s; sleep 3600"]
+          envFrom:
+            - configMapRef:
+                name: meter-poller-config
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi

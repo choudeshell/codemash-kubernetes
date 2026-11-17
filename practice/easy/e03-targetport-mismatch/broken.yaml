@@ -1,0 +1,89 @@
+# E03: the Service forwards to port 8080 ("everything listens on 8080, right?").
+# The tariff API listens on 9898. Endpoints exist, the pods are Ready, and every call fails.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e03
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tariff-api
+  namespace: practice-e03
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: tariff-api
+  template:
+    metadata:
+      labels:
+        app: tariff-api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http        # the probe talks to the pod directly, so it passes
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tariff-api
+  namespace: practice-e03
+spec:
+  selector:
+    app: tariff-api
+  ports:
+    - port: 80
+      targetPort: 8080          # <- nothing listens on 8080; the app is on 9898
+---
+# The caller: the invoice calculator asks for tariffs every 3 seconds.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-calc
+  namespace: practice-e03
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-calc
+  template:
+    metadata:
+      labels:
+        app: invoice-calc
+    spec:
+      terminationGracePeriodSeconds: 2   # sh as PID 1 ignores SIGTERM; don't wait 30s
+      containers:
+        - name: calc
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              while true; do
+                if out=$(wget -q -T 3 -O - http://tariff-api/healthz 2>&1); then
+                  echo "$(date +%T) OK tariffs loaded: $(echo $out)"
+                else
+                  echo "$(date +%T) ERROR fetching tariffs: $out"
+                fi
+                sleep 3
+              done
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi

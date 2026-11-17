@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fx-rates
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fx-rates
+  template:
+    metadata:
+      labels:
+        app: fx-rates
+    spec:
+      containers:
+        - name: rates
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 2

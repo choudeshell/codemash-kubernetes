@@ -1,0 +1,43 @@
+# E05: the Deployment has NO metadata.namespace, so it lands wherever the
+# person applying it points kubectl: the -n flag, or else their context's namespace.
+# The runbook says to apply it with `-n practice-e05-other` (a stale copy-paste).
+# Everyone else looks for it in practice-e05.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e05
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e05-other
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-export
+  # <- no namespace here: "whatever kubectl is pointed at"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-export
+  template:
+    metadata:
+      labels:
+        app: invoice-export
+    spec:
+      containers:
+        - name: export
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          env:
+            - name: PODINFO_UI_MESSAGE
+              value: "invoice-export"
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi

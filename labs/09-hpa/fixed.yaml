@@ -1,0 +1,30 @@
+# FIX 09: utilization is measured against the REQUEST. No request, no percentage.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rate-calculator
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rate-calculator
+  template:
+    metadata:
+      labels:
+        app: rate-calculator
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - name: http
+              containerPort: 9898
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 64Mi

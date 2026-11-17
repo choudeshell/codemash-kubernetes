@@ -1,0 +1,89 @@
+# M06: the meter-read API drops requests during EVERY deploy.
+# Two things race when a pod is deleted:
+#   1. the kubelet sends SIGTERM to the container
+#   2. the endpoints controller removes the pod from the Service, and every node's
+#      kube-proxy then updates its rules
+# Nothing makes (2) finish before (1). This server exits the instant it gets SIGTERM,
+# so for a moment the Service still sends traffic to a pod that's already gone.
+# It also has no readiness probe, so new pods get traffic before they're listening.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m06
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-api
+  namespace: practice-m06
+data:
+  server.py: |
+    import http.server, os, signal, socket, time
+
+    def on_sigterm(signum, frame):
+        print(time.strftime("%H:%M:%S"), "SIGTERM received, exiting immediately", flush=True)
+        os._exit(0)                     # <- no draining: in-flight and incoming requests just die
+
+    signal.signal(signal.SIGTERM, on_sigterm)
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"   # keep-alive: clients reuse connections, like real HTTP clients
+        def do_GET(self):
+            time.sleep(0.02)            # a real request takes a little time
+            body = f"meter reads ok from {socket.gethostname()}\n".encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+        def log_message(self, *a): pass
+
+    print(time.strftime("%H:%M:%S"), "meter-api listening on :8080", flush=True)
+    http.server.ThreadingHTTPServer(("", 8080), H).serve_forever()
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meter-api
+  namespace: practice-m06
+spec:
+  selector:
+    app: meter-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-api
+  namespace: practice-m06
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: meter-api
+  template:
+    metadata:
+      labels:
+        app: meter-api
+    spec:
+      containers:
+        - name: api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/server.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+          # <- no readinessProbe: "Running" is treated as "ready for traffic"
+          # <- no preStop hook: SIGTERM arrives while the Service still routes here
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: meter-api

@@ -1,0 +1,32 @@
+# FIX E02: run the binary by its path relative to the image's WORKDIR (/home/app).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e02
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: site-registry
+  namespace: practice-e02
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: site-registry
+  template:
+    metadata:
+      labels:
+        app: site-registry
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi

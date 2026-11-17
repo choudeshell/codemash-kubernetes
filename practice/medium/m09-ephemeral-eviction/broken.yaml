@@ -1,0 +1,63 @@
+# M09: the month-end report exporter builds CSV exports in /tmp before uploading
+# them. Nobody cleans up, and the container has a 50Mi ephemeral-storage limit
+# (the namespace template sets one for every app). Writes to the container's own
+# filesystem, logs, and emptyDir volumes all count against that limit.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m09
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: report-exporter
+  namespace: practice-m09
+data:
+  export.py: |
+    import os, time
+    print("report-exporter starting month-end run", flush=True)
+    n = 0
+    while True:
+        n += 1
+        path = f"/tmp/export-site-{n:04d}.csv"
+        with open(path, "wb") as f:
+            f.write(os.urandom(5 * 1024 * 1024))   # 5MB per site export
+        # <- BUG: the upload step "forgets" to delete the local file
+        print(f"exported site {n}: {path} (total {n*5}MB on local disk)", flush=True)
+        time.sleep(2)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: report-exporter
+  namespace: practice-m09
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: report-exporter
+  template:
+    metadata:
+      labels:
+        app: report-exporter
+    spec:
+      containers:
+        - name: exporter
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/export.py"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+              ephemeral-storage: 20Mi
+            limits:
+              memory: 64Mi
+              ephemeral-storage: 50Mi   # <- the writable layer + logs may not exceed 50Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: report-exporter

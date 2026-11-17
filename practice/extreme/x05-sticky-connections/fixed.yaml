@@ -1,0 +1,53 @@
+# FIX X05 (option C): client-side load balancing over a headless Service.
+#
+# clusterIP: None means DNS for tariff-calc-headless returns EVERY ready pod IP instead of one
+# virtual IP. The renderer re-resolves every 10s and round-robins requests across one keep-alive
+# connection per pod IP. New pods get traffic within one refresh; deleted pods drop out.
+# This is what gRPC's round_robin policy and most service-mesh sidecars do for you.
+apiVersion: v1
+kind: Service
+metadata:
+  name: tariff-calc-headless
+  namespace: practice-x05
+spec:
+  clusterIP: None
+  selector: {app: tariff-calc}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-renderer
+  namespace: practice-x05
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: invoice-renderer}
+  template:
+    metadata:
+      labels: {app: invoice-renderer}
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: renderer
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/renderer.py"]
+          env:
+            - name: TARIFF_HOST
+              value: "tariff-calc-headless"   # was tariff-calc (ClusterIP)
+            - name: CONNECTIONS
+              value: "8"
+            - name: MAX_REQUESTS_PER_CONN
+              value: "0"
+            - name: BALANCE_MODE
+              value: "client-rr"              # was service
+            - name: RESOLVE_EVERY_SECONDS
+              value: "10"
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: invoice-renderer-code}

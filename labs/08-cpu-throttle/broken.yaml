@@ -1,0 +1,96 @@
+# LAB 08: the usage-forecast service crunches meter history in a background thread
+# and answers /healthz from the same process. Someone "right-sized" its CPU limit
+# from a dashboard taken at 3am, when it was idle. Under the limit, the kernel
+# throttles the whole process, and the health check can't answer within 1 second.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lab-08
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: usage-forecast
+  namespace: lab-08
+data:
+  forecast.py: |
+    import http.server, threading, time, math, hashlib
+
+    MODEL = b"\x00" * (64 * 1024 * 1024)   # the in-memory forecast model (64MB)
+
+    def crunch():
+        n = 0
+        while True:                       # forecasting: CPU-heavy batches, short pause between
+            for i in range(200000):
+                math.sqrt(i) * math.sin(i)
+            n += 1
+            time.sleep(0.05)
+            if n % 50 == 0:
+                print(time.strftime("%H:%M:%S"), f"forecast pass {n} complete", flush=True)
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            t0 = time.time()
+            # /healthz verifies the model isn't corrupted: ~40ms of CPU on an idle core.
+            digest = hashlib.sha256(MODEL).hexdigest()[:12]
+            took = time.time() - t0
+            if took > 0.5:
+                print(time.strftime("%H:%M:%S"), f"WARN /healthz took {took:.1f}s", flush=True)
+            try:
+                self.send_response(200); self.end_headers(); self.wfile.write(f"ok model={digest}\n".encode())
+            except BrokenPipeError:
+                print(time.strftime("%H:%M:%S"), "WARN /healthz caller hung up before we answered", flush=True)
+        def log_message(self, *a): pass
+
+    print(time.strftime("%H:%M:%S"), "usage-forecast starting", flush=True)
+    srv = http.server.ThreadingHTTPServer(("", 8080), H)   # listening before the heavy work starts
+    print(time.strftime("%H:%M:%S"), "usage-forecast listening on :8080, starting forecast engine", flush=True)
+    threading.Thread(target=crunch, daemon=True).start()
+    srv.serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-forecast
+  namespace: lab-08
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: usage-forecast
+  template:
+    metadata:
+      labels:
+        app: usage-forecast
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: forecast
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/forecast.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 5
+            timeoutSeconds: 1          # <- the default; fine for an idle app, not a throttled one
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 20m                 # <- 2% of one core: 2ms of CPU per 100ms period
+              memory: 128Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: usage-forecast

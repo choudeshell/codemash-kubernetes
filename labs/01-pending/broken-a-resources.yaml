@@ -1,0 +1,26 @@
+# LAB 01a: someone copied requests from a prod sizing doc onto a laptop cluster.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: report-generator
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: report-generator
+  template:
+    metadata:
+      labels:
+        app: report-generator
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: "16"        # 16 whole cores
+              memory: 64Gi
+            limits:
+              memory: 64Gi

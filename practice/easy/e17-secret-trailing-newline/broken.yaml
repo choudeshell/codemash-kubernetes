@@ -1,0 +1,170 @@
+# E17: the billing API logs in to the meter database with a password from the
+# Secret "billing-db-credentials". Someone followed the old runbook:
+#     echo "Gr1dP0wer-2026" | base64
+# echo adds a newline, so the base64 below decodes to the password PLUS "\n".
+# (meter-db stands in for the real database. Its own credentials are correct.)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e17
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: billing-db-credentials
+  namespace: practice-e17
+type: Opaque
+data:
+  username: YmlsbGluZ19zdmM=           # echo -n "billing_svc" | base64   (fine)
+  password: R3IxZFAwd2VyLTIwMjYK       # echo "Gr1dP0wer-2026" | base64   (<- trailing newline!)
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: meter-db-server
+  namespace: practice-e17
+type: Opaque
+stringData:
+  BILLING_SVC_PASSWORD: "Gr1dP0wer-2026"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: apps
+  namespace: practice-e17
+data:
+  meterdb.py: |
+    # A stand-in "database": POST /login with JSON {"user": ..., "password": ...}
+    import json, os
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    EXPECTED = {"billing_svc": os.environ["BILLING_SVC_PASSWORD"]}
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            user, pw = body.get("user", ""), body.get("password", "")
+            if EXPECTED.get(user) == pw:
+                print(f"meter-db: login ok for user {user!r}", flush=True)
+                self.send_response(200)
+            else:
+                # never log the password itself; length is enough to debug
+                print(f"meter-db: auth failed for user {user!r} "
+                      f"(got password of length {len(pw)})", flush=True)
+                self.send_response(401)
+            self.end_headers()
+        def log_message(self, *a):
+            pass
+
+    print("meter-db listening on 0.0.0.0:5432", flush=True)
+    HTTPServer(("0.0.0.0", 5432), H).serve_forever()
+  billing.py: |
+    import json, os, time, urllib.request, urllib.error
+    USER = os.environ["DB_USER"]
+    PASSWORD = os.environ["DB_PASSWORD"]
+    while True:
+        req = urllib.request.Request(
+            "http://meter-db:5432/login",
+            data=json.dumps({"user": USER, "password": PASSWORD}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            urllib.request.urlopen(req, timeout=3)
+            print(f"billing-api: connected to meter-db as {USER}", flush=True)
+        except urllib.error.HTTPError as e:
+            print(f"billing-api: meter-db login FAILED for {USER}: HTTP {e.code}", flush=True)
+        except Exception as e:
+            print(f"billing-api: meter-db unreachable: {e}", flush=True)
+        time.sleep(10)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-db
+  namespace: practice-e17
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-db
+  template:
+    metadata:
+      labels:
+        app: meter-db
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: db
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/meterdb.py"]
+          envFrom:
+            - secretRef:
+                name: meter-db-server
+          ports:
+            - containerPort: 5432
+          volumeMounts:
+            - name: apps
+              mountPath: /app
+          resources:
+            requests:
+              cpu: 5m
+              memory: 24Mi
+      volumes:
+        - name: apps
+          configMap:
+            name: apps
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meter-db
+  namespace: practice-e17
+spec:
+  selector:
+    app: meter-db
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-api
+  namespace: practice-e17
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: billing-api
+  template:
+    metadata:
+      labels:
+        app: billing-api
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/billing.py"]
+          env:
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: billing-db-credentials
+                  key: username
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: billing-db-credentials
+                  key: password
+          volumeMounts:
+            - name: apps
+              mountPath: /app
+          resources:
+            requests:
+              cpu: 5m
+              memory: 24Mi
+      volumes:
+        - name: apps
+          configMap:
+            name: apps

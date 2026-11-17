@@ -1,0 +1,28 @@
+# E07 (stage 2): "fine, I'll add limits." 3 x 256Mi = 768Mi of limits.
+# The quota allows 512Mi in total, so only two pods fit.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-render
+  namespace: practice-e07
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: invoice-render
+  template:
+    metadata:
+      labels:
+        app: invoice-render
+    spec:
+      containers:
+        - name: render
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi       # <- 3 replicas x 256Mi = 768Mi > 512Mi quota

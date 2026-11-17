@@ -1,0 +1,15 @@
+# FIX M02: allow one replica to be disrupted at a time. maxUnavailable: 1 keeps
+# the budget correct when you later scale replicas up or down (minAvailable: N
+# silently becomes "0 disruptions allowed" whenever replicas drops to N).
+# The drain now evicts one pod, waits for its replacement to become Ready
+# somewhere else, then evicts the next.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: meter-ingest
+  namespace: practice-m02
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: meter-ingest

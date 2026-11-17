@@ -1,0 +1,294 @@
+# X09: incompatible message format during a rolling deploy. Namespace practice-x09. Everything starts at v1:
+#   meter-api x3 (producer) --POST /reading--> usage-aggregator x3 (consumer) --> usage-store (billing totals)
+#   meter-api also reports what it SENT to usage-store, so usage-store can reconcile sent vs billed.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-x09
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: x09-code
+  namespace: practice-x09
+data:
+  meter_api.py: |
+    # meter-api: forwards 15-minute interval reads to usage-aggregator. FORMAT picks the wire format.
+    import json, os, random, socket, threading, time, urllib.request, urllib.error
+    FORMAT = os.environ.get("FORMAT", "v1")          # v1 | v2
+    RATE = float(os.environ.get("READS_PER_S", "10"))
+    AGG, STORE = "http://usage-aggregator:8080", "http://usage-store:8080"
+    ME = socket.gethostname()
+    lock = threading.Lock(); win = {"n": 0, "kwh": 0.0, "ok": 0, "rejected": 0}; unreported = {"n": 0, "kwh": 0.0}
+
+    def encode(meter, kwh):
+        # ---------------------------------------------------------------- the interesting part
+        if FORMAT == "v1":
+            return {"meter": meter, "usage": round(kwh, 3)}                       # usage in kWh (implicit!)
+        return {"schema": 2, "meter": meter, "usage": round(kwh * 1000), "unit": "Wh"}   # v2: integer Wh
+
+    def send(msg, kwh):
+        k = "rejected"
+        for attempt in range(2):                     # one retry for network errors (pod going away)
+            try:
+                req = urllib.request.Request(AGG + "/reading", data=json.dumps(msg).encode(), method="POST",
+                                             headers={"Content-Type": "application/json", "Connection": "close"})
+                urllib.request.urlopen(req, timeout=3).read(); k = "ok"; break
+            except urllib.error.HTTPError:
+                break                                # 400 = consumer refused it: don't retry
+            except Exception:
+                time.sleep(0.2)
+        with lock:
+            win[k] += 1
+
+    def report_sent():                               # tell the reconciliation job what we sent (every 1s)
+        with lock: u = dict(unreported); unreported.update(n=0, kwh=0.0)
+        if not u["n"]: return
+        try: urllib.request.urlopen(urllib.request.Request(f"{STORE}/sent?n={u['n']}&kwh={u['kwh']:.3f}", data=b"", method="POST"), timeout=3).read()
+        except Exception as e:
+            print(f"store unreachable, will resend: {e}", flush=True)
+            with lock: unreported["n"] += u["n"]; unreported["kwh"] += u["kwh"]
+
+    def report():
+        t = 0
+        while True:
+            time.sleep(1); report_sent(); t += 1
+            if t % 5 == 0:
+                with lock: w = dict(win); win.update(n=0, kwh=0.0, ok=0, rejected=0)
+                print(f"meter-api {FORMAT} sent={w['n'] / 5:4.1f}/s ok={w['ok'] / 5:4.1f}/s rejected={w['rejected'] / 5:4.1f}/s", flush=True)
+
+    def on_term(*_):                                 # stop sending, let in-flight sends finish, report, exit
+        global RATE; RATE = 0.001; time.sleep(1); report_sent(); os._exit(0)
+    import signal; signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=on_term).start())
+    threading.Thread(target=report, daemon=True).start()
+    print(f"meter-api {ME} starting: wire FORMAT={FORMAT}", flush=True)
+    nxt = time.time()
+    while True:
+        nxt += 1 / RATE; time.sleep(max(0, nxt - time.time()))
+        kwh = random.uniform(0.5, 3.0)
+        with lock: win["n"] += 1; win["kwh"] += kwh; unreported["n"] += 1; unreported["kwh"] += kwh
+        threading.Thread(target=send, args=(encode(f"M-{random.randint(1, 9999):04d}", kwh), kwh), daemon=True).start()
+
+  usage_aggregator.py: |
+    # usage-aggregator: parses reads, adds kWh to the customer's billing period (usage-store).
+    import json, os, socket, threading, time, urllib.request
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+    PARSER = os.environ.get("PARSER", "v1")          # v1 | v2 | tolerant
+    STORE = "http://usage-store:8080"; ME = socket.gethostname()
+    lock = threading.Lock(); buf = {"n": 0, "kwh": 0.0, "max": 0.0}; win = {"ok": 0, "err": 0}
+
+    # ---------------------------------------------------------------- the interesting part
+    def parse_v1(msg):
+        return msg["meter"], float(msg["usage"])                         # v1: usage is kWh
+
+    def parse_v2(msg):
+        assert msg["unit"] == "Wh", f"unknown unit {msg['unit']}"        # v2: usage is Wh, unit is required
+        return msg["meter"], msg["usage"] / 1000
+
+    def parse_tolerant(msg):                                             # expand: accept BOTH, decide by version
+        schema = msg.get("schema", 1)
+        if schema == 1: return parse_v1(msg)
+        if schema == 2: return parse_v2(msg)
+        raise ValueError(f"unsupported schema {schema}")
+
+    PARSE = {"v1": parse_v1, "v2": parse_v2, "tolerant": parse_tolerant}[PARSER]
+
+    def flush_once():
+        with lock: b = dict(buf); buf.update(n=0, kwh=0.0, max=0.0)
+        if b["n"]:
+            try: urllib.request.urlopen(urllib.request.Request(f"{STORE}/billed?n={b['n']}&kwh={b['kwh']:.3f}&max={b['max']:.3f}", data=b"", method="POST"), timeout=3).read()
+            except Exception as e:
+                print(f"store unreachable, will resend: {e}", flush=True)
+                with lock: buf["n"] += b["n"]; buf["kwh"] += b["kwh"]; buf["max"] = max(buf["max"], b["max"])
+
+    def flush():
+        while True:
+            time.sleep(1); flush_once()
+
+    def on_term():                                   # graceful: keep serving while endpoints update, then flush
+        time.sleep(3); flush_once(); os._exit(0)
+    import signal; signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=on_term).start())
+
+    def report():
+        while True:
+            time.sleep(5)
+            with lock: w = dict(win); win.update(ok=0, err=0)
+            print(f"usage-aggregator PARSER={PARSER} accepted={w['ok'] / 5:4.1f}/s errors={w['err'] / 5:4.1f}/s", flush=True)
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def reply(self, code, body=b"ok"):
+            self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def do_GET(self): self.reply(200)
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                meter, kwh = PARSE(json.loads(raw))
+            except Exception as e:
+                with lock: win["err"] += 1
+                print(f"ERROR cannot parse reading {raw.decode()}: {type(e).__name__}: {e}", flush=True)
+                return self.reply(400, b"bad reading")
+            with lock:
+                buf["n"] += 1; buf["kwh"] += kwh; buf["max"] = max(buf["max"], kwh); win["ok"] += 1
+            self.reply(200)
+
+    class S(ThreadingHTTPServer): daemon_threads = True; request_queue_size = 256
+    threading.Thread(target=flush, daemon=True).start(); threading.Thread(target=report, daemon=True).start()
+    print(f"usage-aggregator {ME} starting: PARSER={PARSER}", flush=True)
+    S(("0.0.0.0", 8080), H).serve_forever()
+
+  usage_store.py: |
+    # usage-store: billing-period totals + reconciliation (what meters sent vs what we billed).
+    import json, threading, time
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+    from urllib.parse import urlparse, parse_qs
+    lock = threading.Lock()
+    tot = {"sent_n": 0, "sent_kwh": 0.0, "billed_n": 0, "billed_kwh": 0.0}
+    win = {"sent_kwh": 0.0, "billed_kwh": 0.0, "max": 0.0}
+    def report():
+        while True:
+            time.sleep(5)
+            with lock: t = dict(tot); w = dict(win); win.update(sent_kwh=0.0, billed_kwh=0.0, max=0.0)
+            drift = (t["billed_kwh"] / t["sent_kwh"] - 1) * 100 if t["sent_kwh"] else 0
+            missing = t["sent_n"] - t["billed_n"]
+            print(f"recon reads sent={t['sent_n']} billed={t['billed_n']} missing={missing:<4}"
+                  f" | kWh sent={t['sent_kwh']:,.0f} billed={t['billed_kwh']:,.0f} drift={drift:+.1f}%"
+                  f" | last 5s: billed/sent={w['billed_kwh'] / w['sent_kwh'] if w['sent_kwh'] else 0:7.2f}x largest-15min-read={w['max']:,.1f}kWh", flush=True)
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            with lock: body = json.dumps(tot).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def do_POST(self):
+            u = urlparse(self.path); q = {k: float(v[0]) for k, v in parse_qs(u.query).items()}
+            with lock:
+                if u.path == "/sent":
+                    tot["sent_n"] += int(q["n"]); tot["sent_kwh"] += q["kwh"]; win["sent_kwh"] += q["kwh"]
+                elif u.path == "/billed":
+                    tot["billed_n"] += int(q["n"]); tot["billed_kwh"] += q["kwh"]; win["billed_kwh"] += q["kwh"]
+                    win["max"] = max(win["max"], q.get("max", 0))
+            self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+    class S(ThreadingHTTPServer): daemon_threads = True
+    threading.Thread(target=report, daemon=True).start()
+    print("usage-store: reconciliation every 5s", flush=True)
+    S(("0.0.0.0", 8080), H).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-store
+  namespace: practice-x09
+  labels: {app: usage-store, exercise: x09}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: usage-store}
+  template:
+    metadata:
+      labels: {app: usage-store, exercise: x09}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: usage-store
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/usage_store.py"]
+          ports: [{name: http, containerPort: 8080}]
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 150m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x09-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: usage-store
+  namespace: practice-x09
+spec:
+  selector: {app: usage-store}
+  ports: [{port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-aggregator
+  namespace: practice-x09
+  labels: {app: usage-aggregator, exercise: x09}
+spec:
+  replicas: 3
+  minReadySeconds: 15              # each new pod must stay Ready 15s before the rollout continues
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: usage-aggregator}
+  template:
+    metadata:
+      labels: {app: usage-aggregator, exercise: x09, version: v1}
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: usage-aggregator
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/usage_aggregator.py"]
+          env:
+            - {name: PARSER, value: "v1"}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x09-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: usage-aggregator
+  namespace: practice-x09
+spec:
+  selector: {app: usage-aggregator}
+  ports: [{port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-api
+  namespace: practice-x09
+  labels: {app: meter-api, exercise: x09}
+spec:
+  replicas: 3
+  minReadySeconds: 15
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: meter-api}
+  template:
+    metadata:
+      labels: {app: meter-api, exercise: x09, version: v1}
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: meter-api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/meter_api.py"]
+          env:
+            - {name: FORMAT, value: "v1"}
+            - {name: READS_PER_S, value: "10"}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x09-code}

@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bill-printer-code
+  namespace: workshop
+data:
+  printer.py: |
+    import time
+    print("bill-printer starting", flush=True)
+    print("loading tariff tables into memory...", flush=True)
+    tables = [b"t" * (1024 * 1024) for _ in range(96)]   # 96MB of rate tables
+    print(f"loaded {len(tables)} tables, ready", flush=True)
+    while True:
+        time.sleep(3600)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bill-printer
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bill-printer
+  template:
+    metadata:
+      labels:
+        app: bill-printer
+    spec:
+      containers:
+        - name: printer
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/printer.py"]
+          resources:
+            requests:
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: code
+              mountPath: /app
+      volumes:
+        - name: code
+          configMap:
+            name: bill-printer-code

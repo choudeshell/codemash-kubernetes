@@ -1,0 +1,27 @@
+# E06, part 2: "let's just rename the app label everywhere."
+# Selector and template now agree with each other, but the Deployment already exists
+# and spec.selector is immutable once created.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: site-sync
+  namespace: practice-e06
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: site-sync-worker       # <- changing the selector of an existing Deployment
+  template:
+    metadata:
+      labels:
+        app: site-sync-worker
+    spec:
+      containers:
+        - name: sync
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi

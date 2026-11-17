@@ -1,0 +1,22 @@
+# A meter-reading ingest worker. It caches every batch it has seen
+# (a "temporary" dedupe optimization from 2019). The cache never shrinks.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-ingest-code
+  namespace: workshop
+data:
+  worker.py: |
+    import os, time
+    MB = 1024 * 1024
+    max_cache_mb = int(os.environ.get("MAX_CACHE_MB", "0"))   # 0 = unbounded (the bug)
+    cache = []
+    batch = 0
+    print("meter-ingest started", flush=True)
+    while True:
+        batch += 1
+        cache.append(b"x" * (8 * MB))                          # ~8MB per batch, touched for real
+        if max_cache_mb and len(cache) * 8 > max_cache_mb:
+            cache.pop(0)
+        print(f"processed batch {batch}: 1200 meter reads ok (cache={len(cache) * 8}MB)", flush=True)
+        time.sleep(1)

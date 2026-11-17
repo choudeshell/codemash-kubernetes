@@ -1,0 +1,50 @@
+# FIX X04 (platform side): ndots:2. A name with 2+ dots is tried as-is FIRST.
+#   api.weather.example          (2 dots) -> 1 try (A + AAAA)        = 2 queries
+#   weather-api.practice-x04        (1 dot)  -> search list still works for in-cluster short names
+#   weather-api                  (0 dots) -> search list still works
+# The app code and the hostname are unchanged. Only dnsConfig.options moved.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-gateway
+  namespace: practice-x04
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: meter-gateway}
+  template:
+    metadata:
+      labels: {app: meter-gateway}
+    spec:
+      terminationGracePeriodSeconds: 2
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.43.0.153"]
+        searches: [practice-x04.svc.cluster.local, svc.cluster.local, cluster.local]
+        options:
+          - {name: ndots, value: "2"}     # was "5"
+      # On a normal pod (dnsPolicy: ClusterFirst) you'd keep the cluster nameserver and only add:
+      #   dnsConfig:
+      #     options:
+      #       - {name: ndots, value: "2"}
+      containers:
+        - name: gateway
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/gateway.py"]
+          env:
+            - name: WEATHER_HOST
+              value: "api.weather.example"
+            - name: READINGS_PER_SEC
+              value: "200"                # still month-end
+            - name: WORKERS
+              value: "256"
+            - name: DNS_CACHE_SECONDS
+              value: "0"
+          resources:
+            requests: {cpu: 100m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: meter-gateway-code}

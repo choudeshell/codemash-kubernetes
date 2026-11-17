@@ -1,0 +1,36 @@
+# E04: the meter-reading poller expects its settings in a ConfigMap
+# called "meter-poller-config". That ConfigMap was never created in this namespace
+# (it lives in the team's other cluster, and nobody copied it over).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e04
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-poller
+  namespace: practice-e04
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-poller
+  template:
+    metadata:
+      labels:
+        app: meter-poller
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: poller
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "echo polling $METER_API_URL every ${POLL_INTERVAL_SECONDS}s; sleep 3600"]
+          envFrom:
+            - configMapRef:
+                name: meter-poller-config     # <- does not exist in practice-e04
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi

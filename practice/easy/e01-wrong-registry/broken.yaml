@@ -1,0 +1,87 @@
+# E01: three services, three wrong image paths, three different error messages.
+# The tag (6.7.1) is right every time. The registry/repository part is wrong.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e01
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-ingest
+  namespace: practice-e01
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-ingest
+  template:
+    metadata:
+      labels:
+        app: meter-ingest
+    spec:
+      containers:
+        - name: app
+          image: ghcr.io/podinfo/podinfo:6.7.1      # <- wrong org: the repo lives under stefanprodan/, not podinfo/
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-render
+  namespace: practice-e01
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-render
+  template:
+    metadata:
+      labels:
+        app: invoice-render
+    spec:
+      containers:
+        - name: app
+          image: docker.io/library/podinfo:6.7.1   # <- no registry in the copy-pasted name, so it became Docker Hub's library/
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tariff-sync
+  namespace: practice-e01
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tariff-sync
+  template:
+    metadata:
+      labels:
+        app: tariff-sync
+    spec:
+      containers:
+        - name: app
+          image: registry.billing.internal/podinfo/podinfo:6.7.1   # <- a private registry that doesn't exist from this cluster
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi

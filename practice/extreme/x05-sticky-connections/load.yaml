@@ -1,0 +1,38 @@
+# The month-end bill run: invoice-renderer keeps 8 HTTP/1.1 keep-alive connections open to
+# tariff-calc and fires quotes back-to-back on each one. Python's http.client reuses a
+# connection until it breaks, exactly like a pooled HTTP client in Java/.NET/Go.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-renderer
+  namespace: practice-x05
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: invoice-renderer}
+  template:
+    metadata:
+      labels: {app: invoice-renderer}
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: renderer
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/renderer.py"]
+          env:
+            - name: TARIFF_HOST
+              value: "tariff-calc"
+            - name: CONNECTIONS
+              value: "8"
+            - name: MAX_REQUESTS_PER_CONN
+              value: "0"                  # 0 = reuse forever
+            - name: BALANCE_MODE
+              value: "service"            # service | client-rr
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: invoice-renderer-code}

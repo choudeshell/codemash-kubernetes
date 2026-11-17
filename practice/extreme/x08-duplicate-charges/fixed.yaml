@@ -1,0 +1,111 @@
+# X08 fix: same code, flags only. Apply, then repeat the same trigger.
+#   billrun   CLIENT_TIMEOUT_S 5 -> 12      the outermost caller waits the LONGEST
+#   gateway   TOTAL_BUDGET_MS 0 -> 10000    all attempts together fit inside the caller's 12s
+#             ATTEMPT_TIMEOUT_MS 2000->5000 longer than payments normally needs, even when slow
+#             DEADLINE_PROPAGATION on       tell payments how long we will actually wait (X-Deadline-Ms)
+#             IDEMPOTENCY on                one Idempotency-Key per payment, reused on every retry
+#   payments  IDEMPOTENCY on                dedupe by key: a retry gets the original result, not a new charge
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments
+  namespace: practice-x08
+  labels: {app: payments, exercise: x08}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: payments}
+  template:
+    metadata:
+      labels: {app: payments, exercise: x08}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: payments
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/payments.py"]
+          env:
+            - {name: WORK_MS, value: "200"}
+            - {name: SLOW_MS, value: "0"}
+            - {name: IDEMPOTENCY, value: "on"}             # FIX
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x08-code}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: practice-x08
+  labels: {app: gateway, exercise: x08}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: gateway}
+  template:
+    metadata:
+      labels: {app: gateway, exercise: x08}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: gateway
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/gateway.py"]
+          env:
+            - {name: ATTEMPT_TIMEOUT_MS, value: "5000"}    # FIX: longer than payments needs
+            - {name: RETRIES, value: "2"}
+            - {name: TOTAL_BUDGET_MS, value: "10000"}      # FIX: < billrun's 12s
+            - {name: DEADLINE_PROPAGATION, value: "on"}    # FIX
+            - {name: IDEMPOTENCY, value: "on"}             # FIX
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x08-code}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billrun
+  namespace: practice-x08
+  labels: {app: billrun, exercise: x08}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: billrun}
+  template:
+    metadata:
+      labels: {app: billrun, exercise: x08}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: billrun
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/billrun.py"]
+          env:
+            - {name: INVOICES_PER_S, value: "4"}
+            - {name: CLIENT_TIMEOUT_S, value: "12"}        # FIX: outermost caller waits longest
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x08-code}

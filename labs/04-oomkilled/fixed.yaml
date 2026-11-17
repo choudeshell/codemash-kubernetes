@@ -1,0 +1,38 @@
+# FIX 04: fix the leak (bound the cache) AND size the limit from measured usage.
+# Raising the limit alone just makes it die later.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-ingest
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-ingest
+  template:
+    metadata:
+      labels:
+        app: meter-ingest
+    spec:
+      containers:
+        - name: worker
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/worker.py"]
+          env:
+            - name: MAX_CACHE_MB
+              value: "64"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 160Mi
+          volumeMounts:
+            - name: code
+              mountPath: /app
+      volumes:
+        - name: code
+          configMap:
+            name: meter-ingest-code

@@ -1,0 +1,64 @@
+# X03 FIX: same code, different probes and flags on api.
+#  - readinessProbe -> /ready  (local: initialised?)  never calls the database
+#  - livenessProbe  -> /livez  (trivial)               never calls the database
+#  - startupProbe   -> /ready  gives warmup its own budget
+#  - DB_TIMEOUT_MS 3000 -> 500, DEGRADE=on: invoice routes fail FAST or serve the cached copy
+#  - warmup: 2 at a time instead of 10, with up to 5s random jitter per attempt
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: practice-x03
+  labels: {app: api, exercise: x03}
+spec:
+  replicas: 4
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api, exercise: x03}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/api.py"]
+          env:
+            - name: DB_TIMEOUT_MS
+              value: "500"
+            - name: HEALTH_DB_TIMEOUT_MS
+              value: "1000"
+            - name: DEGRADE
+              value: "on"
+            - name: WARMUP_QUERIES
+              value: "20"
+            - name: WARMUP_PARALLEL
+              value: "2"
+            - name: WARMUP_RETRY_SECONDS
+              value: "2"
+            - name: WARMUP_JITTER_SECONDS
+              value: "5"
+          ports:
+            - name: http
+              containerPort: 8080
+          startupProbe:                      # warmup gets its own budget (up to 30s)
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 2
+            failureThreshold: 15
+          readinessProbe:                    # LOCAL only: am I up and initialised?
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+          livenessProbe:                     # trivial: is the process responsive at all?
+            httpGet: {path: /livez, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x03-code}

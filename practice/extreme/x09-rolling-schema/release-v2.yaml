@@ -1,0 +1,76 @@
+# X09 trigger: "release 2.0" ships BOTH services at once, the way a single Helm chart / one pipeline would.
+#   meter-api        FORMAT v1 -> v2   readings now carry integer Wh + "unit" (+ "schema": 2)
+#   usage-aggregator PARSER v1 -> v2   parses the new format (and only the new format)
+# Each Deployment rolls 1 pod at a time (maxSurge 1, maxUnavailable 0, minReadySeconds 15): ~1 minute of mixed versions.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-aggregator
+  namespace: practice-x09
+  labels: {app: usage-aggregator, exercise: x09}
+spec:
+  replicas: 3
+  minReadySeconds: 15              # each new pod must stay Ready 15s before the rollout continues
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: usage-aggregator}
+  template:
+    metadata:
+      labels: {app: usage-aggregator, exercise: x09, version: v2}
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: usage-aggregator
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/usage_aggregator.py"]
+          env:
+            - {name: PARSER, value: "v2"}   # new parser: expects {"usage": <Wh>, "unit": "Wh"}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x09-code}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-api
+  namespace: practice-x09
+  labels: {app: meter-api, exercise: x09}
+spec:
+  replicas: 3
+  minReadySeconds: 15
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: meter-api}
+  template:
+    metadata:
+      labels: {app: meter-api, exercise: x09, version: v2}
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: meter-api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/meter_api.py"]
+          env:
+            - {name: FORMAT, value: "v2"}   # new wire format: integer Wh
+            - {name: READS_PER_S, value: "10"}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x09-code}

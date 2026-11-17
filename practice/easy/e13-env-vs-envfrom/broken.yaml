@@ -1,0 +1,57 @@
+# E13: the tariff loader gets its settings from the ConfigMap "tariff-settings"
+# via envFrom. Ops changed the ConfigMap to the new region and restarted the pods.
+# But the Deployment ALSO sets TARIFF_REGION directly under env: (left over from a
+# local test), and env: always beats envFrom.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e13
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tariff-settings
+  namespace: practice-e13
+data:
+  TARIFF_REGION: "PJM-EAST"            # what ops wants
+  TOU_BILLING_ENABLED: "true"          # what ops wants
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tariff-loader
+  namespace: practice-e13
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tariff-loader
+  template:
+    metadata:
+      labels:
+        app: tariff-loader
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: loader
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              echo "tariff-loader: loading rate schedules for region=$TARIFF_REGION"
+              echo "tariff-loader: time-of-use billing enabled=$TOU_BILLING_ENABLED"
+              sleep 3600
+          envFrom:
+            - configMapRef:
+                name: tariff-settings
+          env:
+            - name: TARIFF_REGION              # <- leftover from a local test; overrides the ConfigMap
+              value: "ERCOT"
+            - name: TOU_BILLING_ENABLED        # <- same: overrides the ConfigMap
+              value: "false"
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi

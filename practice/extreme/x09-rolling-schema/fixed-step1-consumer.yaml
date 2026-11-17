@@ -1,0 +1,40 @@
+# X09 fix, step 1 of 3 (EXPAND): ship a consumer that understands BOTH formats, and nothing else.
+# Producers are still v1. Wait for this rollout to finish (and for zero errors) before step 2.
+#   kubectl apply -f fixed-step1-consumer.yaml && kubectl -n practice-x09 rollout status deploy/usage-aggregator
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-aggregator
+  namespace: practice-x09
+  labels: {app: usage-aggregator, exercise: x09}
+spec:
+  replicas: 3
+  minReadySeconds: 15              # each new pod must stay Ready 15s before the rollout continues
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: usage-aggregator}
+  template:
+    metadata:
+      labels: {app: usage-aggregator, exercise: x09, version: v2}
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: usage-aggregator
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/usage_aggregator.py"]
+          env:
+            - {name: PARSER, value: "tolerant"}   # reads v1 (no "schema") AND v2 ("schema": 2)
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x09-code}

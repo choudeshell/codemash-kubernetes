@@ -1,0 +1,44 @@
+# E12: the platform team requires CPU/memory requests and limits on every
+# container. The developer added them... but indented the block two spaces too far,
+# so it landed INSIDE the last env entry instead of on the container.
+# Default kubectl rejects this. The "fix" from a search result was --validate=false.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e12
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-api
+  namespace: practice-e12
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: usage-api
+  template:
+    metadata:
+      labels:
+        app: usage-api
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          env:
+            - name: PODINFO_UI_MESSAGE
+              value: "usage-api"
+            - name: USAGE_CACHE_MB
+              value: "64"
+              resources:                 # <- two spaces too deep: this is part of env[1], not the container
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi

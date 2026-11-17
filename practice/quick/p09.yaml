@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-api
+  namespace: workshop
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meter-api
+      tier: backend
+  template:
+    metadata:
+      labels:
+        app: meter-api
+        tier: backend
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - name: http
+              containerPort: 9898
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meter-api
+  namespace: workshop
+spec:
+  selector:
+    app: meter-api
+    tier: api
+  ports:
+    - port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-dashboard
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-dashboard
+  template:
+    metadata:
+      labels:
+        app: meter-dashboard
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: dashboard
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              while true; do
+                wget -qO- -T 3 http://meter-api/ >/dev/null 2>&1 && echo "$(date +%T) dashboard refreshed" \
+                  || echo "$(date +%T) ERROR: meter-api unavailable: $(wget -qO- -T 3 http://meter-api/ 2>&1)"
+                sleep 4
+              done

@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-mailer
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-mailer
+  template:
+    metadata:
+      labels:
+        app: invoice-mailer
+    spec:
+      containers:
+        - name: mailer
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["pyhton", "-u", "-m", "http.server", "8025"]

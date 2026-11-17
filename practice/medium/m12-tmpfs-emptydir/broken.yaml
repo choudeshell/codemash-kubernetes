@@ -1,0 +1,71 @@
+# M12: the statement spooler renders utility-bill PDFs into a local spool
+# directory and an uploader ships them off in batches. Someone made the spool
+# "fast" with emptyDir medium: Memory (tmpfs). The memory limit was sized from the
+# Python process's heap, measured on a laptop where the spool was a disk folder.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m12
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: statement-spooler
+  namespace: practice-m12
+data:
+  spooler.py: |
+    import os, time, glob, resource
+    SPOOL = os.environ.get("SPOOL_DIR", "/spool")
+    KEEP = int(os.environ.get("SPOOL_KEEP_FILES", "40"))   # uploader ships a batch of 40 at a time
+    blob = os.urandom(2 * 1024 * 1024)                       # one rendered statement ~2 MiB
+    n = 0
+    while True:
+        n += 1
+        with open(f"{SPOOL}/statement-{n:06d}.pdf", "wb") as f:
+            f.write(blob)
+        files = sorted(glob.glob(f"{SPOOL}/*.pdf"))
+        for old in files[:-KEEP]:                            # bounded: keep the newest 40
+            os.remove(old)
+        spool_mb = sum(os.path.getsize(p) for p in glob.glob(f"{SPOOL}/*.pdf")) // (1024 * 1024)
+        rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+        print(f"spooled statement {n}: spool={spool_mb}MiB process_rss={rss_mb}MiB", flush=True)
+        time.sleep(2)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: statement-spooler
+  namespace: practice-m12
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: statement-spooler
+  template:
+    metadata:
+      labels:
+        app: statement-spooler
+    spec:
+      containers:
+        - name: spooler
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/spooler.py"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 64Mi            # "the process only uses ~20MiB"
+          volumeMounts:
+            - name: app
+              mountPath: /app
+            - name: spool
+              mountPath: /spool
+      volumes:
+        - name: app
+          configMap:
+            name: statement-spooler
+        - name: spool
+          emptyDir:
+            medium: Memory            # <- tmpfs: every byte written here is RAM, charged to this pod

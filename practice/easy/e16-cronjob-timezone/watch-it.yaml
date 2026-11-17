@@ -1,0 +1,55 @@
+# E16 (stage 2): watch the difference happen.
+# EDIT BOTH schedule lines before applying: set MINUTE and HOUR to a time about
+# 3 minutes from now on YOUR LOCAL clock (24-hour). Example: it's 14:32 now ->
+#   schedule: "35 14 * * *"
+# If you're not in US Eastern time, also change timeZone below to your IANA zone
+# (for example America/Chicago, Europe/London, Asia/Kolkata).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: export-no-tz
+  namespace: practice-e16
+spec:
+  schedule: "35 14 * * *"              # <- EDIT: MINUTE HOUR, your local time + ~3 min
+  # no timeZone: read as UTC
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: export
+              image: busybox:1.36
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "-c", "echo export-no-tz ran at $(date '+%H:%M:%S %Z')"]
+              resources:
+                requests:
+                  cpu: 5m
+                  memory: 8Mi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: export-with-tz
+  namespace: practice-e16
+spec:
+  schedule: "35 14 * * *"              # <- EDIT: same MINUTE HOUR as above
+  timeZone: "America/New_York"         # <- change if you're not in US Eastern time
+  successfulJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: export
+              image: busybox:1.36
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "-c", "echo export-with-tz ran at $(date '+%H:%M:%S %Z')"]
+              resources:
+                requests:
+                  cpu: 5m
+                  memory: 8Mi

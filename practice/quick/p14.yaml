@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: weather-sync-code
+  namespace: workshop
+data:
+  sync.py: |
+    import argparse, time
+    p = argparse.ArgumentParser(prog="weather-sync")
+    p.add_argument("--region", required=True)
+    p.add_argument("--interval-seconds", type=int, default=300)
+    args = p.parse_args()
+    print(f"weather-sync: pulling degree-days for {args.region} every {args.interval_seconds}s", flush=True)
+    while True:
+        time.sleep(args.interval_seconds)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: weather-sync
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: weather-sync
+  template:
+    metadata:
+      labels:
+        app: weather-sync
+    spec:
+      containers:
+        - name: sync
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/sync.py"]
+          args: ["--region", "us-east", "--interval", "5m"]
+          volumeMounts:
+            - name: code
+              mountPath: /app
+      volumes:
+        - name: code
+          configMap:
+            name: weather-sync-code

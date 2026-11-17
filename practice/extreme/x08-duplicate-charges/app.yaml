@@ -1,0 +1,333 @@
+# X08: duplicate charges. Namespace practice-x08:
+#   billrun (4 invoices/s, 5s timeout) --> gateway (2s per attempt, 2 retries) --> payments (charges card, writes ledger)
+# Timeouts are upside down (the caller gives up before the callee does) and nothing is idempotent.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-x08
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: x08-code
+  namespace: practice-x08
+data:
+  payments.py: |
+    # payments: authorizes the card, then commits the charge to the ledger (sqlite).
+    #   POST /charge?invoice=INV-..&amount=..   headers (optional): Idempotency-Key, X-Deadline-Ms
+    #   GET  /ledger                            totals + duplicate report
+    import json, os, random, select, socket, sqlite3, threading, time
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+    from urllib.parse import urlparse, parse_qs
+
+    WORK_MS     = int(os.environ.get("WORK_MS", "200"))      # normal card authorization time
+    SLOW_MS     = int(os.environ.get("SLOW_MS", "0"))        # fault: extra latency, +/-50% jitter
+    IDEMPOTENCY = os.environ.get("IDEMPOTENCY", "off") == "on"
+
+    db = sqlite3.connect(":memory:", check_same_thread=False); dbl = threading.Lock()
+    db.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, invoice TEXT, amount REAL, idem_key TEXT UNIQUE, at REAL)")
+    pending = {}                       # idem_key -> Event, for requests still being worked on
+    lock = threading.Lock(); win = {}; lat = []
+    def inc(k):
+        with lock: win[k] = win.get(k, 0) + 1
+
+    def caller_gone(sock):
+        """True if the client already closed its end of the connection (it gave up on us)."""
+        try:
+            r, _, _ = select.select([sock], [], [], 0)
+            return bool(r) and sock.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
+    def ledger():
+        with dbl:
+            rows = db.execute("SELECT COUNT(*), COUNT(DISTINCT invoice), COALESCE(SUM(amount), 0) FROM ledger").fetchone()
+            dups = db.execute("SELECT invoice, COUNT(*), SUM(amount) FROM ledger GROUP BY invoice HAVING COUNT(*) > 1 ORDER BY invoice").fetchall()
+        extra = sum(c - 1 for _, c, _ in dups)
+        hist = {}
+        for _, c, _ in dups: hist[f"charged_{c}x"] = hist.get(f"charged_{c}x", 0) + 1
+        over = sum(s - s / c for _, c, s in dups)
+        return {"charges": rows[0], "invoices": rows[1], "duplicate_invoices": len(dups), "extra_charges": extra,
+                "overbilled_usd": round(over, 2), "histogram": hist, "examples": [{"invoice": i, "times_charged": c} for i, c, _ in dups[-5:]]}
+
+    def reporter():
+        while True:
+            time.sleep(5)
+            with lock: w = dict(win); win.clear(); l = sorted(lat); lat.clear()
+            L = ledger(); r = lambda k: w.get(k, 0) / 5
+            p50 = int(l[len(l) // 2]) if l else 0
+            print(f"payments in={r('in'):4.1f}/s charged={r('charged'):4.1f}/s nobody-listening={r('abandoned'):4.1f}/s"
+                  f" deadline-rejected={r('deadline'):4.1f}/s deduped={r('deduped'):4.1f}/s p50={p50}ms"
+                  f" | LEDGER charges={L['charges']} invoices={L['invoices']} DUPLICATES={L['duplicate_invoices']}"
+                  f" overbilled=${L['overbilled_usd']:,.2f}", flush=True)
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def reply(self, code, obj):
+            body = json.dumps(obj).encode()
+            try:
+                self.send_response(code); self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            except OSError: pass
+        def do_GET(self):
+            if self.path.startswith("/ledger"): return self.reply(200, ledger())
+            self.reply(200, {"ok": True})
+        def do_POST(self):
+            global SLOW_MS
+            t0 = time.time(); u = urlparse(self.path); q = parse_qs(u.query)
+            if u.path == "/fault":                                     # runtime fault knob (no restart, keeps the ledger)
+                SLOW_MS = int(q.get("slow_ms", ["0"])[0]); print(f"*** FAULT slow_ms={SLOW_MS}", flush=True)
+                return self.reply(200, {"slow_ms": SLOW_MS})
+            invoice, amount = q["invoice"][0], float(q["amount"][0])
+            key = self.headers.get("Idempotency-Key") if IDEMPOTENCY else None
+            budget = self.headers.get("X-Deadline-Ms")                # remaining time the caller will wait
+            deadline = t0 + int(budget) / 1000 if budget else None
+            inc("in")
+            # ---------------------------------------------------------------- the interesting part
+            if key:
+                with dbl: row = db.execute("SELECT id FROM ledger WHERE idem_key=?", (key,)).fetchone()
+                if row:                                                # already charged: return the same answer
+                    inc("deduped"); return self.reply(200, {"invoice": invoice, "charge_id": row[0], "replayed": True})
+                with lock:
+                    ev = pending.get(key)
+                    if ev is None: pending[key] = threading.Event()
+                if ev is not None:                                     # same key still in progress elsewhere
+                    inc("deduped"); return self.reply(409, {"error": "in progress, retry later"})
+            try:
+                time.sleep((WORK_MS + SLOW_MS * random.uniform(0.5, 1.5)) / 1000)   # authorize the card
+                if deadline and time.time() > deadline:                # caller has given up: don't commit
+                    inc("deadline"); return self.reply(504, {"error": "deadline exceeded, not charged"})
+                with dbl:
+                    cur = db.execute("INSERT INTO ledger (invoice, amount, idem_key, at) VALUES (?,?,?,?)",
+                                     (invoice, amount, key, time.time())); db.commit()
+                inc("charged")
+                with lock: lat.append((time.time() - t0) * 1000)
+                if caller_gone(self.connection):
+                    inc("abandoned")
+                    print(f"  charged {invoice} ${amount:.2f} after {time.time() - t0:.1f}s, but the caller already hung up", flush=True)
+                self.reply(200, {"invoice": invoice, "charge_id": cur.lastrowid})
+            finally:
+                if key:
+                    with lock: pending.pop(key, None)
+
+    class S(ThreadingHTTPServer): daemon_threads = True; request_queue_size = 256
+    threading.Thread(target=reporter, daemon=True).start()
+    print(f"payments: work={WORK_MS}ms slow={SLOW_MS}ms idempotency={'on' if IDEMPOTENCY else 'off'}", flush=True)
+    S(("0.0.0.0", 8080), H).serve_forever()
+
+  gateway.py: |
+    # gateway: the payments API gateway. Retries failed/slow attempts.
+    import json, os, threading, time, uuid, urllib.request, urllib.error
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+    from urllib.parse import urlparse, parse_qs
+
+    UPSTREAM        = os.environ.get("UPSTREAM", "http://payments:8080")
+    ATTEMPT_TIMEOUT = int(os.environ.get("ATTEMPT_TIMEOUT_MS", "2000"))
+    RETRIES         = int(os.environ.get("RETRIES", "2"))
+    TOTAL_BUDGET    = int(os.environ.get("TOTAL_BUDGET_MS", "0"))      # 0 = no overall budget
+    PROPAGATE       = os.environ.get("DEADLINE_PROPAGATION", "off") == "on"
+    IDEMPOTENCY     = os.environ.get("IDEMPOTENCY", "off") == "on"
+    lock = threading.Lock(); win = {}
+    def inc(k):
+        with lock: win[k] = win.get(k, 0) + 1
+
+    def reporter():
+        while True:
+            time.sleep(5)
+            with lock: w = dict(win); win.clear()
+            r = lambda k: w.get(k, 0) / 5
+            print(f"gateway requests={r('in'):4.1f}/s attempts={r('attempt'):4.1f}/s ok={r('ok'):4.1f}/s failed={r('failed'):4.1f}/s"
+                  f" attempt-timeouts={r('timeout'):4.1f}/s", flush=True)
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def reply(self, code, obj):
+            body = json.dumps(obj).encode()
+            try:
+                self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            except OSError: pass
+        def do_GET(self): self.reply(200, {"ok": True})
+        def do_POST(self):
+            # ---------------------------------------------------------------- the interesting part
+            t0 = time.time(); inc("in"); last = "no attempt"
+            key = str(uuid.uuid4())                       # ONE key per logical payment, reused on every retry
+            for attempt in range(1 + RETRIES):
+                timeout = ATTEMPT_TIMEOUT / 1000
+                if TOTAL_BUDGET:
+                    remaining = TOTAL_BUDGET / 1000 - (time.time() - t0)
+                    if remaining <= 0.05: break
+                    timeout = min(timeout, remaining)
+                headers = {}
+                if PROPAGATE:   headers["X-Deadline-Ms"] = str(int(timeout * 1000))   # "I'll wait this long"
+                if IDEMPOTENCY: headers["Idempotency-Key"] = key
+                req = urllib.request.Request(UPSTREAM + self.path, data=b"", method="POST", headers=headers)
+                inc("attempt")
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                        inc("ok"); return self.reply(200, json.loads(r.read()))
+                except urllib.error.HTTPError as e:
+                    last = f"HTTP {e.code}"
+                    if e.code == 409: time.sleep(0.5)      # same payment still in progress: wait, then ask again
+                except Exception as e:
+                    inc("timeout"); last = f"attempt {attempt + 1} timed out after {timeout:.1f}s"
+            inc("failed"); self.reply(504, {"error": last})
+
+    class S(ThreadingHTTPServer): daemon_threads = True; request_queue_size = 256
+    threading.Thread(target=reporter, daemon=True).start()
+    print(f"gateway: attempt_timeout={ATTEMPT_TIMEOUT}ms retries={RETRIES} total_budget={TOTAL_BUDGET or 'none'}"
+          f" deadline_propagation={'on' if PROPAGATE else 'off'} idempotency={'on' if IDEMPOTENCY else 'off'}", flush=True)
+    S(("0.0.0.0", 8080), H).serve_forever()
+
+  billrun.py: |
+    # billrun: month-end auto-pay. Charges INVOICES_PER_S distinct invoices per second, each exactly once.
+    import os, random, threading, time, urllib.request
+    URL = os.environ.get("GATEWAY", "http://gateway:8080")
+    RATE = float(os.environ.get("INVOICES_PER_S", "4")); TIMEOUT = float(os.environ.get("CLIENT_TIMEOUT_S", "5"))
+    lock = threading.Lock(); win = {}; tot = {"sent": 0, "ok": 0}
+    RUN = "".join(random.choice("ABCDEFGHJKLMNPQRSTUVWXYZ") for _ in range(3))   # unique per billrun pod
+    def pay(n):
+        amt = round(random.uniform(40, 900), 2)
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{URL}/charge?invoice=INV-{RUN}-{n:05d}&amount={amt}", data=b"", method="POST"), timeout=TIMEOUT).read()
+            k = "ok"
+        except urllib.error.HTTPError as e: k = f"http_{e.code}"
+        except Exception: k = "timeout"
+        with lock:
+            win[k] = win.get(k, 0) + 1
+            if k == "ok": tot["ok"] += 1
+    def report():
+        while True:
+            time.sleep(5)
+            with lock: w = dict(win); win.clear(); t = dict(tot)
+            print(f"billrun sent={t['sent']} paid_ok={t['ok']} | last 5s: ok={w.get('ok', 0)} errors={sum(v for k, v in w.items() if k != 'ok')} {w}", flush=True)
+    threading.Thread(target=report, daemon=True).start()
+    print(f"billrun: {RATE} invoices/s, client timeout {TIMEOUT}s", flush=True)
+    n, nxt = 0, time.time()
+    while True:
+        nxt += 1 / RATE; time.sleep(max(0, nxt - time.time()))
+        n += 1
+        with lock: tot["sent"] += 1
+        threading.Thread(target=pay, args=(n,), daemon=True).start()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments
+  namespace: practice-x08
+  labels: {app: payments, exercise: x08}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: payments}
+  template:
+    metadata:
+      labels: {app: payments, exercise: x08}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: payments
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/payments.py"]
+          env:
+            - {name: WORK_MS, value: "200"}
+            - {name: SLOW_MS, value: "0"}
+            - {name: IDEMPOTENCY, value: "off"}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x08-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payments
+  namespace: practice-x08
+spec:
+  selector: {app: payments}
+  ports: [{port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: practice-x08
+  labels: {app: gateway, exercise: x08}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: gateway}
+  template:
+    metadata:
+      labels: {app: gateway, exercise: x08}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: gateway
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/gateway.py"]
+          env:
+            - {name: ATTEMPT_TIMEOUT_MS, value: "2000"}
+            - {name: RETRIES, value: "2"}
+            - {name: TOTAL_BUDGET_MS, value: "0"}
+            - {name: DEADLINE_PROPAGATION, value: "off"}
+            - {name: IDEMPOTENCY, value: "off"}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x08-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: practice-x08
+spec:
+  selector: {app: gateway}
+  ports: [{port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billrun
+  namespace: practice-x08
+  labels: {app: billrun, exercise: x08}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: billrun}
+  template:
+    metadata:
+      labels: {app: billrun, exercise: x08}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: billrun
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/billrun.py"]
+          env:
+            - {name: INVOICES_PER_S, value: "4"}
+            - {name: CLIENT_TIMEOUT_S, value: "5"}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x08-code}

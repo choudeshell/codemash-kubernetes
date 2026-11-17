@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: weather-normalizer
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: weather-normalizer
+  template:
+    metadata:
+      labels:
+        app: weather-normalizer
+    spec:
+      initContainers:
+        - name: wait-for-db
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              until nslookup weather-db.workshop.svc.cluster.local; do
+                echo "waiting for weather-db..."
+                sleep 3
+              done
+      containers:
+        - name: normalizer
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent

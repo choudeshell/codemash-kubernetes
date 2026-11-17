@@ -1,0 +1,60 @@
+# LAB 09: an HPA that can never scale. Target is "50% CPU utilization"...
+# 50% of what? The container has no CPU request.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rate-calculator
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rate-calculator
+  template:
+    metadata:
+      labels:
+        app: rate-calculator
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - name: http
+              containerPort: 9898
+          resources:
+            limits:
+              memory: 64Mi       # memory limit only; no requests at all
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rate-calculator
+  namespace: workshop
+spec:
+  selector:
+    app: rate-calculator
+  ports:
+    - port: 9898
+      targetPort: http
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: rate-calculator
+  namespace: workshop
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: rate-calculator
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50

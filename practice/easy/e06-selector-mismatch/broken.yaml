@@ -1,0 +1,31 @@
+# E06: the selector says "site-sync", the pod template says "site-sync-worker".
+# The API server rejects this before anything is created.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e06
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: site-sync
+  namespace: practice-e06
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: site-sync              # <- selector looks for app=site-sync ...
+  template:
+    metadata:
+      labels:
+        app: site-sync-worker     # <- ... but the pods are labeled app=site-sync-worker
+    spec:
+      containers:
+        - name: sync
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi

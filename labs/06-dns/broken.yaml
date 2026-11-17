@@ -1,0 +1,94 @@
+# LAB 06: two teams, two namespaces, two bugs stacked on top of each other.
+#   - inventory team owns the "stock" service in namespace "inventory"
+#   - shop team's storefront calls it as "http://stock:9898"
+# Bug 1 hides bug 2. Fix them one at a time.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: inventory
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stock
+  namespace: inventory
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: stock
+  template:
+    metadata:
+      labels:
+        app: stock
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          env:
+            - name: PODINFO_UI_MESSAGE
+              value: "stock levels: 4,213 smart meters in warehouse"
+          ports:
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stock
+  namespace: inventory
+spec:
+  selector:
+    app: stock-api        # refactor renamed the label to "stock" last sprint. Nobody updated this.
+  ports:
+    - name: http
+      port: 9898
+      targetPort: http
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: storefront
+  namespace: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: storefront
+  template:
+    metadata:
+      labels:
+        app: storefront
+    spec:
+      containers:
+        - name: web
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: INVENTORY_URL
+              value: "http://stock:9898/"    # works in the inventory team's namespace. Not here.
+          command:
+            - sh
+            - -c
+            - |
+              trap 'echo "storefront shutting down"; exit 0' TERM   # PID 1 ignores SIGTERM without this
+              echo "storefront started, inventory at $INVENTORY_URL"
+              while true; do
+                if out=$(wget -qO- -T 3 "$INVENTORY_URL" 2>&1); then
+                  echo "$(date +%T) OK  $(echo "$out" | grep message)"
+                else
+                  echo "$(date +%T) ERROR rendering product page: inventory unavailable: $out"
+                fi
+                sleep 3
+              done

@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: budget-alerts
+  namespace: workshop
+  annotations:
+    incident-note: "scaled down during INC-2207 noisy alerts, re-enable after fix"
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: budget-alerts
+  template:
+    metadata:
+      labels:
+        app: budget-alerts
+    spec:
+      containers:
+        - name: alerts
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]

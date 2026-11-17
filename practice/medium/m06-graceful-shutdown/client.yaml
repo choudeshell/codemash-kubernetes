@@ -1,0 +1,77 @@
+# Load generator: 8 workers on keep-alive connections hit the meter-api Service and every
+# 5 seconds prints how many requests succeeded and failed, plus a running error total.
+# Run a rollout, read total_err before and after: that's your errors-per-deploy number.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: billing-client
+  namespace: practice-m06
+data:
+  client.py: |
+    import collections, http.client, threading, time
+
+    HOST = "meter-api.practice-m06.svc.cluster.local"
+    WORKERS = 8                       # 8 keep-alive connections, spread across the pods
+    lock = threading.Lock()
+    ok, err, total_err = 0, collections.Counter(), 0
+
+    def worker():
+        global ok, total_err
+        conn = None
+        while True:
+            try:
+                if conn is None:
+                    conn = http.client.HTTPConnection(HOST, 80, timeout=2)
+                conn.request("GET", "/")
+                conn.getresponse().read()
+                with lock: ok += 1
+            except Exception as e:
+                with lock:
+                    err[type(e).__name__] += 1; total_err += 1
+                if conn: conn.close()
+                conn = None
+                time.sleep(0.1)
+            time.sleep(0.02)
+
+    for _ in range(WORKERS):
+        threading.Thread(target=worker, daemon=True).start()
+
+    while True:
+        time.sleep(5)
+        with lock:
+            detail = ", ".join(f"{k} x{v}" for k, v in err.items())
+            print(time.strftime("%H:%M:%S"), f"last 5s: ok={ok} err={sum(err.values())}"
+                  + (f" ({detail})" if detail else "") + f"  total_err={total_err}", flush=True)
+            ok = 0; err.clear()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-client
+  namespace: practice-m06
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: billing-client
+  template:
+    metadata:
+      labels:
+        app: billing-client
+    spec:
+      containers:
+        - name: client
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/client.py"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: billing-client

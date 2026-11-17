@@ -1,0 +1,445 @@
+# X03: health-check cascade. Namespace practice-x03:
+#   loadgen --10/s /tariffs (no db) + 10/s /invoice/<id> (db)--> api (4 pods) --> ledger-db
+# Broken defaults: readiness AND liveness both call /health, which queries ledger-db.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-x03
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: x03-code
+  namespace: practice-x03
+data:
+  common.py: |
+    # Shared plumbing: counters, a 5s summary line, a JSON /stats endpoint.
+    import json, os, threading, time
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+    REPORT_S = float(os.environ.get("REPORT_SECONDS", "5"))
+
+    class Stats:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.win, self.lat, self.total, self.last, self.peaks = {}, [], {}, {}, {}
+        def inc(self, k, n=1):
+            with self.lock:
+                self.win[k] = self.win.get(k, 0) + n
+                self.total[k] = self.total.get(k, 0) + n
+        def peak(self, k, v):
+            with self.lock:
+                self.peaks[k] = max(self.peaks.get(k, 0), v)
+        def latency(self, ms):
+            with self.lock:
+                self.lat.append(ms)
+        def roll(self):
+            with self.lock:
+                win, lat, peaks = self.win, sorted(self.lat), self.peaks
+                self.win, self.lat, self.peaks = {}, [], {}
+            snap = {k: round(v / REPORT_S, 1) for k, v in win.items()}
+            snap.update(peaks)
+            pct = lambda p: int(lat[min(len(lat) - 1, int(len(lat) * p))]) if lat else 0
+            snap["p50_ms"], snap["p99_ms"] = pct(0.50), pct(0.99)
+            snap["max_ms"] = int(lat[-1]) if lat else 0
+            self.last = snap
+            return snap
+
+    def reporter(stats, fmt):
+        """Every REPORT_S seconds print one line. fmt(snapshot) -> str."""
+        def loop():
+            while True:
+                time.sleep(REPORT_S)
+                print(fmt(stats.roll()), flush=True)
+        threading.Thread(target=loop, daemon=True).start()
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 1024      # don't let the kernel backlog be the bottleneck
+
+    class Base(BaseHTTPRequestHandler):
+        def reply(self, code, obj):
+            body = json.dumps(obj).encode()
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass                   # the caller already gave up on us
+        def log_message(self, *a):
+            pass
+  ledger_db.py: |
+    # ledger-db: invoices and meter reads. CPU_SLOTS cores shared by all running queries.
+    # After a restart its buffer cache is cold: for COLD_SECONDS every query costs COLD_QUERY_MS
+    # instead of QUERY_MS (it has to go to disk), so it is weakest exactly when it comes back.
+    import os, threading, time
+    from urllib.parse import urlparse
+    from common import Stats, reporter, Server, Base, REPORT_S
+
+    QUERY_MS      = int(os.environ.get("QUERY_MS", "50"))
+    COLD_QUERY_MS = int(os.environ.get("COLD_QUERY_MS", "200"))
+    COLD_SECONDS  = int(os.environ.get("COLD_SECONDS", "40"))
+    SLOTS         = int(os.environ.get("CPU_SLOTS", "4"))
+    STARTUP_S     = int(os.environ.get("STARTUP_SECONDS", "5"))
+    MAX_CONN      = int(os.environ.get("MAX_CONNECTIONS", "30"))   # like Postgres max_connections
+    lock = threading.Lock()
+    state = {"active": 0, "callers": set()}
+    stats = Stats()
+
+    print(f"ledger-db starting: replaying WAL ({STARTUP_S}s)", flush=True)
+    time.sleep(STARTUP_S)
+    started = time.time()
+
+    def run_query(cost_ms):
+        with lock:
+            if state["active"] >= MAX_CONN:
+                stats.inc("rejected"); return False
+            state["active"] += 1
+            stats.peak("peak", state["active"])
+        try:
+            remaining = cost_ms
+            while remaining > 0:                     # cores are shared by everyone running
+                time.sleep(0.005)
+                remaining -= 5 * min(1.0, SLOTS / max(1, state["active"]))
+        finally:
+            with lock: state["active"] -= 1
+        return True
+
+    class H(Base):
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/healthz":
+                return self.reply(200, {"ok": True})
+            cold = time.time() - started < COLD_SECONDS
+            cost = COLD_QUERY_MS if cold else QUERY_MS
+            with lock: state["callers"].add(self.client_address[0])
+            t0 = time.time()
+            if path == "/ping":                      # "SELECT 1" from a health check
+                stats.inc("pings")
+                if not run_query(5): return self.reply(503, {"error": "too many connections"})
+                return self.reply(200, {"pong": True})
+            stats.inc("q")
+            if not run_query(cost):
+                return self.reply(503, {"error": "too many connections"})
+            stats.latency((time.time() - t0) * 1000)
+            self.reply(200, {"invoice": path.rsplit("/", 1)[-1], "amount_due": 1843.27, "cold": cold})
+
+    def fmt(s):
+        with lock:
+            callers = len(state["callers"]); state["callers"] = set()
+        cold = time.time() - started < COLD_SECONDS
+        return (f"ledger-db  queries={s.get('q', 0):5.1f}/s  pings={s.get('pings', 0):5.1f}/s  from_pods={callers}  "
+                f"peak_concurrent={s.get('peak', 0):3d}/{MAX_CONN}  rejected={s.get('rejected', 0):5.1f}/s  query_p50={s['p50_ms']}ms  query_max={s['max_ms']}ms"
+                + ("  CACHE=COLD" if cold else ""))
+
+    reporter(stats, fmt)
+    print(f"ledger-db ready :8080 cores={SLOTS} query={QUERY_MS}ms (cold for {COLD_SECONDS}s: {COLD_QUERY_MS}ms)", flush=True)
+    Server(("", 8080), H).serve_forever()
+  api.py: |
+    # api: the billing API. Two kinds of routes:
+    #   /tariffs         published tariff sheet, served from memory. Does NOT need ledger-db.
+    #   /invoice/<id>    needs ledger-db (cached in-process once seen).
+    # Health endpoints (which ones the probes use is decided in the Deployment, not here):
+    #   /health          "deep" check: runs a query against ledger-db. 503 if that fails.
+    #   /livez           "is this process alive?" Always 200 if the HTTP loop is running.
+    #   /ready           "can I serve?" 200 once warm, or once WARMUP_GRACE_SECONDS have passed.
+    # On start it warms its invoice cache from ledger-db in the background, retrying until it works.
+    import json, os, random, socket, threading, time, urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlparse
+    from common import Stats, reporter, Server, Base
+
+    DB          = os.environ.get("DB_URL", "http://ledger-db:8080")
+    DB_TIMEOUT  = float(os.environ.get("DB_TIMEOUT_MS", "3000")) / 1000
+    HEALTH_TIMEOUT = float(os.environ.get("HEALTH_DB_TIMEOUT_MS", "1000")) / 1000
+    DEGRADE     = os.environ.get("DEGRADE", "off") == "on"         # serve cached invoice if db fails
+    W_QUERIES   = int(os.environ.get("WARMUP_QUERIES", "20"))
+    W_PARALLEL  = int(os.environ.get("WARMUP_PARALLEL", "10"))
+    W_RETRY_S   = float(os.environ.get("WARMUP_RETRY_SECONDS", "2"))
+    W_JITTER_S  = float(os.environ.get("WARMUP_JITTER_SECONDS", "0"))  # random extra delay per try
+    W_GRACE_S   = float(os.environ.get("WARMUP_GRACE_SECONDS", "10"))
+    POD = socket.gethostname()[-5:]
+    TARIFFS = {"RES-1": 0.1432, "COMM-TOU": {"on_peak": 0.1873, "off_peak": 0.0912}, "IND-DEMAND": 14.25}
+
+    stats = Stats()
+    cache, warm, started = {}, {"done": False}, time.time()
+
+    def db_get(path, timeout):
+        with urllib.request.urlopen(DB + path, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    def warmup():
+        attempt, todo = 0, [str(i) for i in range(1, W_QUERIES + 1)]
+        while True:
+            attempt += 1
+            if W_JITTER_S: time.sleep(random.uniform(0, W_JITTER_S))
+            with ThreadPoolExecutor(W_PARALLEL) as pool:
+                loaded = list(pool.map(_warm_one, todo))
+            todo = [i for i, ok in zip(todo, loaded) if not ok]
+            if not todo:
+                warm["done"] = True
+                print(f"api[{POD}] cache warm after {attempt} attempt(s), {time.time() - started:.0f}s after start", flush=True)
+                return
+            print(f"api[{POD}] warmup attempt {attempt}: {W_QUERIES - len(todo)}/{W_QUERIES} invoices loaded, "
+                  f"retrying in {W_RETRY_S:.0f}s", flush=True)
+            time.sleep(W_RETRY_S)
+
+    def _warm_one(i):
+        try:
+            cache[i] = db_get(f"/invoice/{i}", DB_TIMEOUT); return True
+        except Exception:
+            return False
+
+    class H(Base):
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/livez":
+                return self.reply(200, {"alive": True})
+            if path == "/ready":
+                ok = warm["done"] or time.time() - started > W_GRACE_S
+                return self.reply(200 if ok else 503, {"warm": warm["done"]})
+            if path == "/health":                                   # the deep check
+                stats.inc("health")
+                try:
+                    db_get("/ping", HEALTH_TIMEOUT)
+                    return self.reply(200, {"db": "ok"})
+                except Exception as e:
+                    stats.inc("health_fail")
+                    return self.reply(503, {"db": str(e)})
+            t0 = time.time()
+            if path == "/tariffs":                                  # no database involved
+                stats.inc("tariffs")
+                return self.reply(200, {"pod": POD, "tariffs": TARIFFS})
+            if path.startswith("/invoice/"):
+                inv = path.rsplit("/", 1)[-1]
+                try:
+                    body = db_get(f"/invoice/{inv}", DB_TIMEOUT)
+                    cache[inv] = body
+                    stats.inc("invoice_ok")
+                    self.reply(200, {"pod": POD, "invoice": body})
+                except Exception as e:
+                    if DEGRADE and inv in cache:
+                        stats.inc("invoice_stale")
+                        self.reply(200, {"pod": POD, "invoice": cache[inv], "stale": True})
+                    else:
+                        stats.inc("invoice_err")
+                        self.reply(503, {"pod": POD, "error": f"ledger unavailable: {e}"})
+                stats.latency((time.time() - t0) * 1000)
+                return
+            self.reply(404, {"error": "not found"})
+
+    reporter(stats, lambda s: (
+        f"api[{POD}]  tariffs={s.get('tariffs', 0):4.1f}/s  invoice_ok={s.get('invoice_ok', 0):4.1f}/s  "
+        f"invoice_stale={s.get('invoice_stale', 0):4.1f}/s  invoice_err={s.get('invoice_err', 0):4.1f}/s  "
+        f"health_checks={s.get('health', 0):3.1f}/s  health_fail={s.get('health_fail', 0):3.1f}/s  "
+        f"warm={warm['done']}  invoice_p50={s['p50_ms']}ms"))
+    print(f"api[{POD}] starting; warming invoice cache in background "
+          f"({W_QUERIES} invoices, {W_PARALLEL} at a time, db timeout {DB_TIMEOUT}s)", flush=True)
+    threading.Thread(target=warmup, daemon=True).start()
+    Server(("", 8080), H).serve_forever()
+  loadgen.py: |
+    # loadgen: customers on the billing portal. Half look at the tariff sheet (no database needed),
+    # half open an invoice (needs ledger-db). Open loop, steady rate, 2s client timeout.
+    import json, os, random, threading, time, urllib.request
+    from common import Stats, reporter
+
+    API     = os.environ.get("API_URL", "http://api:8080")
+    RPS     = float(os.environ.get("RPS_PER_ROUTE", "10"))
+    TIMEOUT = float(os.environ.get("TIMEOUT_MS", "2000")) / 1000
+    stats = Stats()
+
+    def one(route, path):
+        try:
+            with urllib.request.urlopen(API + path, timeout=TIMEOUT) as r:
+                body = r.read()
+            stats.inc(route + ("_stale" if b'"stale": true' in body else "_ok"))
+        except Exception as e:
+            stats.inc(route + "_fail")
+            if "refused" in str(e): stats.inc("refused")
+
+    def fmt(s):
+        def pct(r):
+            good = s.get(r + "_ok", 0) + s.get(r + "_stale", 0); tot = good + s.get(r + "_fail", 0)
+            return 100 * good / tot if tot else 0
+        return (f"loadgen  /tariffs ok={pct('tariffs'):5.1f}%   /invoice ok={pct('invoice'):5.1f}% "
+                f"(stale={s.get('invoice_stale', 0):4.1f}/s)   connection_refused={s.get('refused', 0):4.1f}/s")
+
+    reporter(stats, fmt)
+    print(f"loadgen -> {API} {RPS}/s to /tariffs and {RPS}/s to /invoice/<id>", flush=True)
+    nxt = time.time()
+    while True:
+        threading.Thread(target=one, args=("tariffs", "/tariffs"), daemon=True).start()
+        threading.Thread(target=one, args=("invoice", f"/invoice/{random.randint(1, 40)}"), daemon=True).start()
+        nxt += 1 / RPS
+        time.sleep(max(0, nxt - time.time()))
+---
+# ledger-db: 50ms/query on 4 cores. After a restart: 5s WAL replay, then 40s of cold cache (200ms/query), max 30 connections.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-db
+  namespace: practice-x03
+  labels: {app: ledger-db, exercise: x03}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: ledger-db}
+  template:
+    metadata:
+      labels: {app: ledger-db, exercise: x03}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: ledger-db
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/ledger_db.py"]
+          env:
+            - name: QUERY_MS
+              value: "50"
+            - name: COLD_QUERY_MS
+              value: "200"
+            - name: COLD_SECONDS
+              value: "40"
+            - name: CPU_SLOTS
+              value: "4"
+            - name: MAX_CONNECTIONS
+              value: "30"
+            - name: STARTUP_SECONDS
+              value: "5"
+            - name: REPORT_SECONDS
+              value: "2"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x03-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-db
+  namespace: practice-x03
+spec:
+  selector: {app: ledger-db}
+  ports:
+    - {port: 8080, targetPort: http}
+---
+# api: 4 replicas. /tariffs never touches the database.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: practice-x03
+  labels: {app: api, exercise: x03}
+spec:
+  replicas: 4
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels: {app: api, exercise: x03}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/api.py"]
+          env:
+            - name: DB_TIMEOUT_MS
+              value: "3000"
+            - name: HEALTH_DB_TIMEOUT_MS
+              value: "1000"
+            - name: DEGRADE
+              value: "off"
+            - name: WARMUP_QUERIES
+              value: "20"
+            - name: WARMUP_PARALLEL
+              value: "10"
+            - name: WARMUP_RETRY_SECONDS
+              value: "2"
+            - name: WARMUP_JITTER_SECONDS
+              value: "0"
+          ports:
+            - name: http
+              containerPort: 8080
+          # "Is the API healthy?" -> "can it reach its database?"  Copied into BOTH probes.
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x03-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: practice-x03
+spec:
+  selector: {app: api}
+  ports:
+    - {port: 8080, targetPort: http}
+---
+# loadgen: customers. 10/s look at tariffs, 10/s open an invoice. 2s timeout.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  namespace: practice-x03
+  labels: {app: loadgen, exercise: x03}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: loadgen}
+  template:
+    metadata:
+      labels: {app: loadgen, exercise: x03}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: loadgen
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/loadgen.py"]
+          env:
+            - name: API_URL
+              value: "http://api:8080"
+            - name: RPS_PER_ROUTE
+              value: "10"
+            - name: TIMEOUT_MS
+              value: "2000"
+            - name: REPORT_SECONDS
+              value: "2"
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 150m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x03-code}

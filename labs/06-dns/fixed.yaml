@@ -1,0 +1,50 @@
+# FIX 06: (1) call the service by its namespaced name, (2) make the selector match the pods.
+apiVersion: v1
+kind: Service
+metadata:
+  name: stock
+  namespace: inventory
+spec:
+  selector:
+    app: stock
+  ports:
+    - name: http
+      port: 9898
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: storefront
+  namespace: shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: storefront
+  template:
+    metadata:
+      labels:
+        app: storefront
+    spec:
+      containers:
+        - name: web
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: INVENTORY_URL
+              value: "http://stock.inventory.svc.cluster.local:9898/"
+          command:
+            - sh
+            - -c
+            - |
+              trap 'echo "storefront shutting down"; exit 0' TERM   # PID 1 ignores SIGTERM without this
+              echo "storefront started, inventory at $INVENTORY_URL"
+              while true; do
+                if out=$(wget -qO- -T 3 "$INVENTORY_URL" 2>&1); then
+                  echo "$(date +%T) OK  $(echo "$out" | grep message)"
+                else
+                  echo "$(date +%T) ERROR rendering product page: inventory unavailable: $out"
+                fi
+                sleep 3
+              done

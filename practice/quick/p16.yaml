@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demand-forecast-config
+  namespace: workshop
+data:
+  forecast.yaml: |
+    horizon_days: 14
+    model: seasonal-naive
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demand-forecast
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demand-forecast
+  template:
+    metadata:
+      labels:
+        app: demand-forecast
+    spec:
+      containers:
+        - name: forecast
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/forecast
+      volumes:
+        - name: config
+          configMap:
+            name: demand-forecast-config
+            items:
+              - key: forecast.yml
+                path: forecast.yaml

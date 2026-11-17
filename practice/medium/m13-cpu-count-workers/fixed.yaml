@@ -1,0 +1,80 @@
+# M13 (fixed): tell the app how many CPUs it actually has, using the downward API.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m13
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bill-calculator
+  namespace: practice-m13
+data:
+  calc.py: |
+    import os, time, multiprocessing as mp
+
+    def worker(i):
+        tariffs = bytearray(24 * 1024 * 1024)          # tariff tables for every utility, ~24MiB
+        for j in range(0, len(tariffs), 4096):          # touch every page so it's really resident
+            tariffs[j] = 1
+        print(f"worker {i} (pid {os.getpid()}) loaded tariff tables", flush=True)
+        while True:
+            sum(range(20000))                            # "calculate a bill"
+            time.sleep(0.05)
+
+    if __name__ == "__main__":
+        workers = int(os.environ.get("WORKERS") or os.cpu_count())
+        print(f"bill-calculator: os.cpu_count()={os.cpu_count()} WORKERS env={os.environ.get('WORKERS')!r} -> starting {workers} workers", flush=True)
+        procs = [mp.Process(target=worker, args=(i,)) for i in range(workers)]
+        for p in procs:
+            p.start()
+            time.sleep(0.5)
+        print(f"all {workers} workers up", flush=True)
+        while True:
+            for p in procs:
+                if not p.is_alive():
+                    print(f"worker pid {p.pid} died (exitcode {p.exitcode}); exiting", flush=True)
+                    raise SystemExit(1)
+            time.sleep(1)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bill-calculator
+  namespace: practice-m13
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bill-calculator
+  template:
+    metadata:
+      labels:
+        app: bill-calculator
+    spec:
+      containers:
+        - name: calc
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/calc.py"]
+          env:
+            - name: WORKERS                 # <- the fix: worker count = the container's CPU limit
+              valueFrom:
+                resourceFieldRef:
+                  containerName: calc
+                  resource: limits.cpu
+                  divisor: "1"              # whole CPUs, rounded UP (500m -> 1)
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 192Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: bill-calculator

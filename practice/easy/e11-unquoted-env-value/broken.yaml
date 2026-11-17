@@ -1,0 +1,38 @@
+# E11: the rate-engine Deployment was converted from a docker-compose file.
+# In compose, `PORT: 8080` and `ENABLE_TOU_RATES: true` are fine. In a Kubernetes
+# EnvVar, `value` must be a STRING. YAML reads 8080 as a number and true as a boolean.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e11
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rate-engine
+  namespace: practice-e11
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rate-engine
+  template:
+    metadata:
+      labels:
+        app: rate-engine
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: engine
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "echo rate-engine on port $PORT, time-of-use rates=$ENABLE_TOU_RATES; sleep 3600"]
+          env:
+            - name: PORT
+              value: 8080                # <- YAML number, not a string
+            - name: ENABLE_TOU_RATES
+              value: true                # <- YAML boolean, not a string
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi

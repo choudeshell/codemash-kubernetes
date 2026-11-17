@@ -1,0 +1,34 @@
+# E02: someone "cleaned up" the command and dropped the ./
+# The podinfo binary lives in the working directory (/home/app), not on $PATH,
+# so the runtime can't find an executable called "podinfo".
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e02
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: site-registry
+  namespace: practice-e02
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: site-registry
+  template:
+    metadata:
+      labels:
+        app: site-registry
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["podinfo", "--port=9898"]     # <- not on $PATH; the binary is ./podinfo
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi

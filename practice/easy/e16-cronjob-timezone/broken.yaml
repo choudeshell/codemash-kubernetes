@@ -1,0 +1,41 @@
+# E16: the nightly invoice export is supposed to run at midnight Eastern,
+# after the day's meter reads are in. The schedule says "0 0 * * *" and nobody set
+# spec.timeZone, so the CronJob controller reads it in the controller's time zone:
+# UTC. Midnight UTC is 8:00 PM Eastern in summer (7:00 PM in winter).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e16
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: invoice-export
+  namespace: practice-e16
+spec:
+  schedule: "0 0 * * *"                # "midnight"... but whose midnight?
+  # timeZone: not set -> UTC on this cluster
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: export
+              image: busybox:1.36
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -c
+                - |
+                  echo "invoice-export: container clock says $(date '+%Y-%m-%d %H:%M:%S %Z')"
+                  echo "invoice-export: exporting invoices for meter reads up to now"
+              resources:
+                requests:
+                  cpu: 5m
+                  memory: 8Mi

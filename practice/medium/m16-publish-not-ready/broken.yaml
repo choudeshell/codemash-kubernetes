@@ -1,0 +1,87 @@
+# M16: the tariff-lookup Service was copied from a StatefulSet example
+# (a headless "peer discovery" Service) and one line came along for the ride.
+# tariff-lookup takes ~30s to load rate tables after start and answers 503 until then.
+# Its readinessProbe is correct. Customers still see errors on every deploy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m16
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tariff-lookup
+  namespace: practice-m16
+data:
+  server.py: |
+    import http.server, os, signal, socket, sys, time
+    WARMUP = int(os.environ.get("WARMUP_SECONDS", "30"))
+    START = time.time()
+    HOST = socket.gethostname()
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            warm = time.time() - START >= WARMUP
+            code = 200 if warm else 503
+            body = f"{HOST} tariff=RES-TOU-2026 rate=0.142\n" if warm else f"{HOST} loading rate tables\n"
+            self.send_response(code); self.end_headers(); self.wfile.write(body.encode())
+        def log_message(self, *a): pass
+
+    print(f"{HOST} loading rate tables for {WARMUP}s", flush=True)
+    http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tariff-lookup
+  namespace: practice-m16
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: tariff-lookup
+  template:
+    metadata:
+      labels:
+        app: tariff-lookup
+    spec:
+      containers:
+        - name: server
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/server.py"]
+          ports:
+            - containerPort: 8080
+          readinessProbe:                 # correct: the pod reports NotReady while warming
+            httpGet:
+              path: /
+              port: 8080
+            periodSeconds: 2
+            failureThreshold: 1
+          resources:
+            requests:
+              cpu: 10m
+              memory: 24Mi
+            limits:
+              memory: 48Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: tariff-lookup
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tariff-lookup
+  namespace: practice-m16
+spec:
+  publishNotReadyAddresses: true      # <- copied from a StatefulSet peer-discovery Service
+  selector:
+    app: tariff-lookup
+  ports:
+    - port: 80
+      targetPort: 8080

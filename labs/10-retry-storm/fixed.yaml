@@ -1,0 +1,150 @@
+# LAB 10 FIX: same code, different flags.
+#  - edge:    no retries at all, 2s timeout (the OUTERMOST timeout is the longest)
+#  - orders:  500ms timeout (shorter than its caller's), 2 retries with exponential backoff + jitter,
+#             a retry budget (retries <= 10% of requests), a circuit breaker, and a fallback price
+#  - pricing: a short queue (20): waiting 5s for a slot is worse than a fast 503
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: edge
+  namespace: lab-10
+  labels: {app: edge, exercise: x01}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: edge}
+  template:
+    metadata:
+      labels: {app: edge, exercise: x01}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: edge
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/tier.py"]
+          env:
+            - name: NAME
+              value: "edge"
+            - name: UPSTREAM
+              value: "http://orders:8080/quote"
+            - name: TIMEOUT_MS
+              value: "2000"
+            - name: RETRIES
+              value: "0"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x01-code}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: lab-10
+  labels: {app: orders, exercise: x01}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: orders}
+  template:
+    metadata:
+      labels: {app: orders, exercise: x01}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: orders
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/tier.py"]
+          env:
+            - name: NAME
+              value: "orders"
+            - name: UPSTREAM
+              value: "http://pricing:8080/price"
+            - name: TIMEOUT_MS
+              value: "500"
+            - name: RETRIES
+              value: "2"
+            - name: BACKOFF_MS
+              value: "100"
+            - name: RETRY_BUDGET
+              value: "0.1"
+            - name: CIRCUIT_BREAKER
+              value: "on"
+            - name: CB_MIN_CALLS
+              value: "10"
+            - name: CB_ERROR_RATE
+              value: "0.5"
+            - name: CB_WINDOW_SECONDS
+              value: "10"
+            - name: CB_OPEN_SECONDS
+              value: "5"
+            - name: FALLBACK
+              value: "on"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 192Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x01-code}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pricing
+  namespace: lab-10
+  labels: {app: pricing, exercise: x01}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: pricing}
+  template:
+    metadata:
+      labels: {app: pricing, exercise: x01}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: pricing
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/pricing.py"]
+          env:
+            - name: WORKERS
+              value: "2"
+            - name: WORK_MS
+              value: "50"
+            - name: MAX_QUEUE
+              value: "20"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 192Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x01-code}

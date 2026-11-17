@@ -1,0 +1,80 @@
+# FIX (lab 07): keep the default-deny (it's a good baseline), and add the allow rules
+# the apps actually need. NetworkPolicies are additive: any policy that allows
+# a connection is enough, so these sit alongside default-deny-all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: lab-07
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Every pod in the namespace may talk to cluster DNS. Forget this one and EVERY name lookup fails.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: lab-07
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# invoice-builder may call tariff-api on 9898 (egress side)...
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: invoice-builder-to-tariff-api
+  namespace: lab-07
+spec:
+  podSelector:
+    matchLabels:
+      app: invoice-builder
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: tariff-api
+      ports:
+        - protocol: TCP
+          port: 9898
+---
+# ...and tariff-api accepts calls from invoice-builder on 9898 (ingress side).
+# With default-deny on both directions you need BOTH halves.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tariff-api-from-invoice-builder
+  namespace: lab-07
+spec:
+  podSelector:
+    matchLabels:
+      app: tariff-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: invoice-builder
+      ports:
+        - protocol: TCP
+          port: 9898

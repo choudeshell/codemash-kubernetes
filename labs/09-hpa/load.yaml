@@ -1,0 +1,30 @@
+# Load generator: 4 busy loops hammering the rate-calculator service.
+# kubectl apply -f labs/09-hpa/load.yaml   ...   kubectl delete -f labs/09-hpa/load.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: load-generator
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: load-generator
+  template:
+    metadata:
+      labels:
+        app: load-generator
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: load
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              for i in 1 2 3 4; do
+                (while true; do wget -qO- http://rate-calculator:9898/ >/dev/null 2>&1; done) &
+              done
+              wait

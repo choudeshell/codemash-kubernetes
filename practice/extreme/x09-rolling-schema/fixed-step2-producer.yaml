@@ -1,0 +1,37 @@
+# X09 fix, step 2 of 3: NOW switch the producer to v2. Every consumer already understands it,
+# so it doesn't matter which producer pod talks to which consumer pod during the rollout.
+#   kubectl apply -f fixed-step2-producer.yaml && kubectl -n practice-x09 rollout status deploy/meter-api
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-api
+  namespace: practice-x09
+  labels: {app: meter-api, exercise: x09}
+spec:
+  replicas: 3
+  minReadySeconds: 15
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: meter-api}
+  template:
+    metadata:
+      labels: {app: meter-api, exercise: x09, version: v2}
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: meter-api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/meter_api.py"]
+          env:
+            - {name: FORMAT, value: "v2"}   # v2 messages carry an explicit "schema": 2
+            - {name: READS_PER_S, value: "10"}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x09-code}

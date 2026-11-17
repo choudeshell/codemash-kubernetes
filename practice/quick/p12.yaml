@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reporting-batch
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: reporting-batch
+  template:
+    metadata:
+      labels:
+        app: reporting-batch
+    spec:
+      nodeSelector:
+        tier: batch
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: reports
+          effect: NoSchedule
+      containers:
+        - name: batch
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi

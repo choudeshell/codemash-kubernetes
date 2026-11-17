@@ -1,0 +1,51 @@
+# M14 (fixed): the ConfigMap gets its own, empty directory and the app is told where it is.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m14
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-portal-config
+  namespace: practice-m14
+data:
+  config.yaml: |
+    ui-message: "Meter portal: October reads are open"
+    ui-color: "#2e7d32"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-portal
+  namespace: practice-m14
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-portal
+  template:
+    metadata:
+      labels:
+        app: meter-portal
+    spec:
+      containers:
+        - name: podinfo
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898", "--config-path=/config"]   # <- point the app at the new dir
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /config          # <- a dedicated directory; /home/app is untouched
+      volumes:
+        - name: config
+          configMap:
+            name: meter-portal-config

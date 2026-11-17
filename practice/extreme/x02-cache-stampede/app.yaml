@@ -1,0 +1,423 @@
+# X02: cache stampede. Namespace practice-x02:
+#   loadgen --30 req/s--> catalog (3 pods x 8 threads, 30s cache) --> rates-db (4 cores, 1s/query)
+# Broken defaults: every pod caches with the SAME 30s TTL, and every thread that misses
+# goes to the database itself.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-x02
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: x02-code
+  namespace: practice-x02
+data:
+  common.py: |
+    # Shared plumbing: counters, a 5s summary line, a JSON /stats endpoint.
+    import json, os, threading, time
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+    REPORT_S = float(os.environ.get("REPORT_SECONDS", "5"))
+
+    class Stats:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.win, self.lat, self.total, self.last, self.peaks = {}, [], {}, {}, {}
+        def inc(self, k, n=1):
+            with self.lock:
+                self.win[k] = self.win.get(k, 0) + n
+                self.total[k] = self.total.get(k, 0) + n
+        def peak(self, k, v):
+            with self.lock:
+                self.peaks[k] = max(self.peaks.get(k, 0), v)
+        def latency(self, ms):
+            with self.lock:
+                self.lat.append(ms)
+        def roll(self):
+            with self.lock:
+                win, lat, peaks = self.win, sorted(self.lat), self.peaks
+                self.win, self.lat, self.peaks = {}, [], {}
+            snap = {k: round(v / REPORT_S, 1) for k, v in win.items()}
+            snap.update(peaks)
+            pct = lambda p: int(lat[min(len(lat) - 1, int(len(lat) * p))]) if lat else 0
+            snap["p50_ms"], snap["p99_ms"] = pct(0.50), pct(0.99)
+            snap["max_ms"] = int(lat[-1]) if lat else 0
+            self.last = snap
+            return snap
+
+    def reporter(stats, fmt):
+        """Every REPORT_S seconds print one line. fmt(snapshot) -> str."""
+        def loop():
+            while True:
+                time.sleep(REPORT_S)
+                print(fmt(stats.roll()), flush=True)
+        threading.Thread(target=loop, daemon=True).start()
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 1024      # don't let the kernel backlog be the bottleneck
+
+    class Base(BaseHTTPRequestHandler):
+        def reply(self, code, obj):
+            body = json.dumps(obj).encode()
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass                   # the caller already gave up on us
+        def log_message(self, *a):
+            pass
+  rates_db.py: |
+    # rates-db: the tariff rate tables. One "rates" query = QUERY_MS of work on CPU_SLOTS cores.
+    # Like a real CPU-bound database, concurrent queries SHARE the cores: one query alone takes 1s,
+    # 8 at once take 2s each, 24 at once take 6s each. Nobody finishes early; everybody gets slow.
+    import os, threading, time
+    from urllib.parse import urlparse
+    from common import Stats, reporter, Server, Base, REPORT_S
+
+    QUERY_MS = int(os.environ.get("QUERY_MS", "1000"))
+    SLOTS    = int(os.environ.get("CPU_SLOTS", "4"))
+    lock = threading.Lock()
+    state = {"active": 0, "callers": set()}
+    stats = Stats()
+
+    class H(Base):
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/healthz":
+                return self.reply(200, {"ok": True})
+            if path == "/stats":
+                return self.reply(200, dict(stats.last, active=state["active"]))
+            t0 = time.time()
+            with lock:
+                state["active"] += 1
+                state["callers"].add(self.client_address[0])
+                stats.peak("peak", state["active"])
+            stats.inc("q")
+            try:
+                remaining = QUERY_MS
+                while remaining > 0:                     # processor sharing: each query gets
+                    time.sleep(0.01)                     # SLOTS/active of a core, at most 1
+                    remaining -= 10 * min(1.0, SLOTS / max(1, state["active"]))
+            finally:
+                with lock: state["active"] -= 1
+            stats.latency((time.time() - t0) * 1000)
+            self.reply(200, {"tariff": "COMMERCIAL-TOU", "on_peak": 0.1873, "off_peak": 0.0912,
+                             "computed_ms": int((time.time() - t0) * 1000)})
+
+    def fmt(s):
+        with lock:
+            callers = len(state["callers"]); state["callers"] = set()
+        n = round(s.get("q", 0) * REPORT_S)
+        line = (f"rates-db  new_queries={n:3d}  from_pods={callers}  peak_concurrent={s.get('peak', 0):3d}  "
+                f"active_now={state['active']:3d}  query_p50={s['p50_ms']}ms  query_max={s['max_ms']}ms")
+        if s.get("peak", 0) > SLOTS:
+            line += f"   <-- {s['peak']} concurrent queries on {SLOTS} cores"
+        return line
+
+    reporter(stats, fmt)
+    print(f"rates-db listening :8080 query={QUERY_MS}ms cores={SLOTS} (one query alone: {QUERY_MS}ms)", flush=True)
+    Server(("", 8080), H).serve_forever()
+  catalog.py: |
+    # catalog: answers "what is the rate for this meter right now?" for the bill run.
+    # It caches the (expensive) rate table from rates-db for TTL_SECONDS. Each pod has WORKERS
+    # request threads. Every cache behaviour is an env flag:
+    #   COALESCE=on                 one rates-db query per pod at a time; other threads wait for it
+    #   STALE_WHILE_REVALIDATE=on   after TTL, keep serving the old table while ONE thread refreshes
+    #   TTL_JITTER=0.2              each refresh picks a TTL of TTL_SECONDS * (1 +/- 20%)
+    #   WARM_ON_START=on            load the table before reporting ready (see readinessProbe)
+    import json, os, random, socket, threading, time, urllib.request
+    from urllib.parse import urlparse
+    from common import Stats, reporter, Server, Base
+
+    DB_URL     = os.environ.get("DB_URL", "http://rates-db:8080/rates")
+    TTL        = float(os.environ.get("TTL_SECONDS", "30"))
+    JITTER     = float(os.environ.get("TTL_JITTER", "0"))
+    COALESCE   = os.environ.get("COALESCE", "off") == "on"
+    SWR        = os.environ.get("STALE_WHILE_REVALIDATE", "off") == "on"
+    WARM       = os.environ.get("WARM_ON_START", "off") == "on"
+    WORKERS    = int(os.environ.get("WORKERS", "8"))
+    DB_TIMEOUT = float(os.environ.get("DB_TIMEOUT_MS", "10000")) / 1000
+    POD        = socket.gethostname()[-5:]
+
+    workers = threading.Semaphore(WORKERS)
+    stats = Stats()
+    cache = {"val": None, "expires": 0.0, "loaded_at": 0.0}
+
+    def load_from_db():
+        stats.inc("db_calls")
+        with urllib.request.urlopen(DB_URL, timeout=DB_TIMEOUT) as r:
+            val = json.loads(r.read())
+        ttl = TTL * (1 + random.uniform(-JITTER, JITTER))
+        cache.update(val=val, expires=time.time() + ttl, loaded_at=time.time())
+        return val
+
+    class SingleFlight:
+        """Many threads ask, one thread queries. The rest wait for its answer."""
+        def __init__(self):
+            self.lock, self.call = threading.Lock(), None
+        def do(self, fn):
+            with self.lock:
+                call, leader = self.call, self.call is None
+                if leader:
+                    call = self.call = {"done": threading.Event(), "val": None, "err": None}
+            if not leader:
+                stats.inc("coalesced")
+                call["done"].wait()
+                if call["err"]: raise call["err"]
+                return call["val"]
+            try:
+                call["val"] = fn()
+                return call["val"]
+            except Exception as e:
+                call["err"] = e
+                raise
+            finally:
+                with self.lock: self.call = None
+                call["done"].set()
+        def busy(self):
+            return self.call is not None
+
+    flight = SingleFlight()
+
+    def get_rates():
+        now = time.time()
+        if cache["val"] is not None and now < cache["expires"]:
+            stats.inc("hit"); return cache["val"]
+        if SWR and cache["val"] is not None:
+            stats.inc("stale")                               # serve the old table right now...
+            if not flight.busy():                            # ...and let ONE thread refresh it
+                threading.Thread(target=lambda: flight.do(load_from_db), daemon=True).start()
+            return cache["val"]
+        stats.inc("miss")
+        return flight.do(load_from_db) if COALESCE else load_from_db()
+
+    class H(Base):
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/healthz":
+                return self.reply(200, {"ok": True})
+            if path == "/ready":
+                ok = cache["val"] is not None or not WARM
+                return self.reply(200 if ok else 503, {"warm": cache["val"] is not None})
+            if path == "/stats":
+                return self.reply(200, stats.last)
+            t0 = time.time()
+            with workers:                                    # WORKERS request threads per pod
+                try:
+                    rates = get_rates()
+                    self.reply(200, {"pod": POD, "rates": rates})
+                    stats.inc("ok")
+                except Exception as e:
+                    stats.inc("errors")
+                    self.reply(503, {"pod": POD, "error": str(e)})
+            stats.latency((time.time() - t0) * 1000)
+
+    def fmt(s):
+        age = int(time.time() - cache["loaded_at"]) if cache["loaded_at"] else -1
+        return (f"catalog[{POD}]  rps={s.get('ok', 0) + s.get('errors', 0):5.1f}  hit={s.get('hit', 0):5.1f}  "
+                f"miss={s.get('miss', 0):5.1f}  stale={s.get('stale', 0):5.1f}  coalesced={s.get('coalesced', 0):4.1f}  "
+                f"db_calls={s.get('db_calls', 0):4.1f}/s  errors={s.get('errors', 0):4.1f}  "
+                f"p50={s['p50_ms']}ms  max={s['max_ms']}ms  cache_age={age}s")
+
+    reporter(stats, fmt)
+    print(f"catalog[{POD}] ttl={TTL}s jitter={JITTER} coalesce={COALESCE} stale_while_revalidate={SWR} "
+          f"warm_on_start={WARM} workers={WORKERS}", flush=True)
+    if WARM:
+        while cache["val"] is None:
+            try:
+                load_from_db(); print(f"catalog[{POD}] cache warm", flush=True)
+            except Exception as e:
+                print(f"catalog[{POD}] warmup failed: {e}; retrying", flush=True); time.sleep(1)
+    Server(("", 8080), H).serve_forever()
+  loadgen.py: |
+    # loadgen: the month-end bill run asking catalog for rates at a steady RPS (open loop).
+    import os, threading, time, urllib.request
+    from common import Stats, reporter
+
+    TARGET  = os.environ.get("TARGET", "http://catalog:8080/rates")
+    RPS     = float(os.environ.get("RPS", "30"))
+    TIMEOUT = float(os.environ.get("TIMEOUT_MS", "2000")) / 1000
+    stats = Stats()
+
+    def one():
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(TARGET, timeout=TIMEOUT) as r:
+                r.read()
+            stats.inc("ok")
+        except Exception:
+            stats.inc("fail")
+        stats.latency((time.time() - t0) * 1000)
+
+    def fmt(s):
+        ok, fail = s.get("ok", 0), s.get("fail", 0)
+        pct = 100 * ok / (ok + fail) if ok + fail else 0
+        bar = "#" * min(40, int(fail))
+        return (f"loadgen  ok={ok:5.1f}/s  fail={fail:5.1f}/s  success={pct:5.1f}%  "
+                f"p50={s['p50_ms']}ms  p99={s['p99_ms']}ms  max={s['max_ms']}ms  {bar}")
+
+    reporter(stats, fmt)
+    print(f"loadgen -> {TARGET} at {RPS} req/s (client timeout {TIMEOUT}s)", flush=True)
+    nxt = time.time()
+    while True:
+        threading.Thread(target=one, daemon=True).start()
+        nxt += 1 / RPS
+        time.sleep(max(0, nxt - time.time()))
+---
+# rates-db: 1 query = 1s of work on 4 cores. 24 concurrent queries = 6s each.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rates-db
+  namespace: practice-x02
+  labels: {app: rates-db, exercise: x02}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: rates-db}
+  template:
+    metadata:
+      labels: {app: rates-db, exercise: x02}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: rates-db
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/rates_db.py"]
+          env:
+            - name: QUERY_MS
+              value: "1000"
+            - name: CPU_SLOTS
+              value: "4"
+            - name: REPORT_SECONDS
+              value: "2"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x02-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rates-db
+  namespace: practice-x02
+spec:
+  selector: {app: rates-db}
+  ports:
+    - {port: 8080, targetPort: http}
+---
+# catalog: 3 replicas, 8 request threads each, 30s cache of the rate table.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+  namespace: practice-x02
+  labels: {app: catalog, exercise: x02}
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: catalog}
+  template:
+    metadata:
+      labels: {app: catalog, exercise: x02}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: catalog
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/catalog.py"]
+          env:
+            - name: TTL_SECONDS
+              value: "30"
+            - name: TTL_JITTER
+              value: "0"
+            - name: COALESCE
+              value: "off"
+            - name: STALE_WHILE_REVALIDATE
+              value: "off"
+            - name: WARM_ON_START
+              value: "off"
+            - name: WORKERS
+              value: "8"
+            - name: DB_TIMEOUT_MS
+              value: "10000"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 150m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x02-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog
+  namespace: practice-x02
+spec:
+  selector: {app: catalog}
+  ports:
+    - {port: 8080, targetPort: http}
+---
+# loadgen: the bill run, a steady 30 rate lookups/s, 2s client timeout.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  namespace: practice-x02
+  labels: {app: loadgen, exercise: x02}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: loadgen}
+  template:
+    metadata:
+      labels: {app: loadgen, exercise: x02}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: loadgen
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/loadgen.py"]
+          env:
+            - name: TARGET
+              value: "http://catalog:8080/rates"
+            - name: RPS
+              value: "30"
+            - name: TIMEOUT_MS
+              value: "2000"
+            - name: REPORT_SECONDS
+              value: "2"
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x02-code}

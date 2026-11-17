@@ -1,0 +1,101 @@
+# M10: the tariff-sync job pulls new utility rates every minute.
+# It used to take 20 seconds. The utility's API got slow; now each run takes ~3 minutes.
+# concurrencyPolicy: Allow (the default) means the CronJob starts a new run every minute
+# whether or not the last one finished. Runs stack up, and every one holds resources.
+# The namespace has a ResourceQuota, so those stacked runs eat the budget that the
+# invoice-api living in the same namespace needs for its next deploy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m10
+---
+# The team's budget: 256Mi of memory requests for everything in the namespace.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: team-budget
+  namespace: practice-m10
+spec:
+  hard:
+    requests.memory: 256Mi
+---
+# invoice-api: the thing customers actually use. 1 pod x 64Mi.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-api
+  namespace: practice-m10
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-api
+  template:
+    metadata:
+      labels:
+        app: invoice-api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9898
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tariff-sync
+  namespace: practice-m10
+data:
+  sync.sh: |
+    echo "$(date +%T) tariff-sync starting in $(hostname)"
+    for i in $(seq 1 18); do
+      echo "$(date +%T) waiting on utility rates API... ($((i*10))s)"
+      sleep 10
+    done
+    echo "$(date +%T) tariff-sync done"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tariff-sync
+  namespace: practice-m10
+spec:
+  schedule: "* * * * *"              # every minute
+  concurrencyPolicy: Allow           # <- the default: start a new run even if the last is still going
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: tariff-sync
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: sync
+              image: busybox:1.36
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "/scripts/sync.sh"]   # ~180s per run, scheduled every 60s
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi            # each overlapping run holds another 64Mi of quota
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+          volumes:
+            - name: scripts
+              configMap:
+                name: tariff-sync

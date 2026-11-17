@@ -1,0 +1,85 @@
+# X10 fix: same code, flags only.
+#   rates-client  RECONNECT=backoff   exponential backoff with full jitter instead of "everyone retries in exactly 1s"
+#   rates-stream  ADMIT_PER_S=6       admission control: accept only what we can handshake; tell the rest to come back later
+#                 startupProbe        don't let liveness kill the pod while it's still taking its first wave of clients
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rates-stream
+  namespace: practice-x10
+  labels: {app: rates-stream, exercise: x10}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: rates-stream}
+  template:
+    metadata:
+      labels: {app: rates-stream, exercise: x10}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: rates-stream
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/rates_stream.py"]
+          env:
+            - {name: HANDSHAKE_CPU_MS, value: "30"}
+            - {name: LISTEN_BACKLOG, value: "128"}
+            - {name: ADMIT_PER_S, value: "6"}          # FIX: admit at most 6 new connections/s (capacity is ~8/s);
+                                                         #      the rest get a cheap "BUSY retry-after=N" and are closed
+          ports:
+            - {name: stream, containerPort: 9000}
+            - {name: health, containerPort: 8080}
+          startupProbe:                              # FIX: liveness doesn't start until the pod has answered once,
+            httpGet: {path: /healthz, port: health}  #      and a slow first minute doesn't get the pod killed
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 2
+            timeoutSeconds: 1
+          livenessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x10-code}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rates-client
+  namespace: practice-x10
+  labels: {app: rates-client, exercise: x10}
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: rates-client}
+  template:
+    metadata:
+      labels: {app: rates-client, exercise: x10}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: rates-client
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/rates_client.py"]
+          env:
+            - {name: CONNS, value: "60"}
+            - {name: RECONNECT, value: "backoff"}      # FIX: exponential backoff (0.5s .. 30s) with FULL jitter,
+                                                    #      and honour the server's retry-after
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {cpu: 150m, memory: 96Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x10-code}

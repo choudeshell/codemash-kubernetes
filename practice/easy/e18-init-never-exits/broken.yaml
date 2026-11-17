@@ -1,0 +1,79 @@
+# E18: the schema migration tool was moved into an init container so the
+# usage API never starts against an old schema. Good idea. But the command was
+# copied from the docker-compose service, which ran it with --serve: apply the
+# migrations, then keep serving a status page. It works... and never exits.
+# Init containers must EXIT 0 before the next one (or the app) can start.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e18
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: migrator
+  namespace: practice-e18
+data:
+  migrate.py: |
+    import sys, time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    MIGRATIONS = ["0041_add_interval_reads", "0042_add_tariff_region", "0043_index_meter_id"]
+    for m in MIGRATIONS:
+        print(f"migrate: applying {m} ... done", flush=True)
+        time.sleep(1)
+    print(f"migrate: schema is up to date ({len(MIGRATIONS)} applied)", flush=True)
+
+    if "--serve" in sys.argv:
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200); self.end_headers()
+                self.wfile.write(b"schema up to date\n")
+            def log_message(self, *a):
+                pass
+        print("migrate: serving migration status on :8081", flush=True)
+        HTTPServer(("0.0.0.0", 8081), H).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-api
+  namespace: practice-e18
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: usage-api
+  template:
+    metadata:
+      labels:
+        app: usage-api
+    spec:
+      terminationGracePeriodSeconds: 2
+      initContainers:
+        - name: migrate
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/migrator/migrate.py", "--serve"]   # <- --serve never returns
+          volumeMounts:
+            - name: migrator
+              mountPath: /migrator
+          resources:
+            requests:
+              cpu: 5m
+              memory: 24Mi
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+      volumes:
+        - name: migrator
+          configMap:
+            name: migrator

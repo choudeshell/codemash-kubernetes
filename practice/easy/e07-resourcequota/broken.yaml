@@ -1,0 +1,40 @@
+# E07 (stage 1): the platform team put a ResourceQuota on the namespace.
+# A quota on requests.memory / limits.memory means every pod MUST declare them.
+# This Deployment declares nothing, so the API server refuses to create its pods.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e07
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: team-billing-quota
+  namespace: practice-e07
+spec:
+  hard:
+    pods: "6"
+    requests.memory: 256Mi
+    limits.memory: 512Mi    # the whole namespace gets 512Mi of limits, total
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-render
+  namespace: practice-e07
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: invoice-render
+  template:
+    metadata:
+      labels:
+        app: invoice-render
+    spec:
+      containers:
+        - name: render
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          # <- no resources: block at all. The quota requires requests.memory and limits.memory.

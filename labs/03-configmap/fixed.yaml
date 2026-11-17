@@ -1,0 +1,56 @@
+# FIX 03: treat config as immutable and versioned. A new ConfigMap NAME changes the
+# pod template, and a pod template change is the only thing that triggers a rollout.
+# (Kustomize's configMapGenerator and Helm's checksum/config annotation automate this.)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pricing-config-2026-q1
+  namespace: workshop
+immutable: true
+data:
+  TARIFF_VERSION: "2026-Q1"
+  settings.yaml: |
+    tariff: 2026-Q1
+    currency: USD
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pricing-api
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pricing-api
+  template:
+    metadata:
+      labels:
+        app: pricing-api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          env:
+            - name: TARIFF_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: pricing-config-2026-q1
+                  key: TARIFF_VERSION
+            - name: PODINFO_UI_MESSAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: pricing-config-2026-q1
+                  key: TARIFF_VERSION
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pricing
+            - name: config
+              mountPath: /app/settings.yaml
+              subPath: settings.yaml
+      volumes:
+        - name: config
+          configMap:
+            name: pricing-config-2026-q1

@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-render
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-render
+  template:
+    metadata:
+      labels:
+        app: invoice-render
+    spec:
+      containers:
+        - name: render
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: INVOICE_BUKCET
+              value: "s3://invoices-prod"
+          command:
+            - sh
+            - -c
+            - |
+              echo "invoice-render v3.4.1 starting"
+              echo "loading templates... ok"
+              if [ -z "$INVOICE_BUCKET" ]; then
+                echo "FATAL: required setting INVOICE_BUCKET is not set" >&2
+                exit 1
+              fi
+              while true; do sleep 3600; done

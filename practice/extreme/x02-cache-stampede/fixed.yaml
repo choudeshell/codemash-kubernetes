@@ -1,0 +1,58 @@
+# X02 FIX: same code, different flags on catalog.
+#  - COALESCE=on                one rates-db query per pod at a time (singleflight)
+#  - STALE_WHILE_REVALIDATE=on  serve the old rate table while one background refresh runs
+#  - TTL_JITTER=0.2             pods stop expiring in lockstep (24s..36s instead of exactly 30s)
+#  - WARM_ON_START=on + readinessProbe /ready: a new pod loads the table BEFORE it gets traffic
+#  - maxSurge 1 / maxUnavailable 0: a rollout adds one cold pod at a time
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+  namespace: practice-x02
+  labels: {app: catalog, exercise: x02}
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: catalog}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}   # one cold pod at a time, never fewer than 3 warm
+  template:
+    metadata:
+      labels: {app: catalog, exercise: x02}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: catalog
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/catalog.py"]
+          env:
+            - name: TTL_SECONDS
+              value: "30"
+            - name: TTL_JITTER
+              value: "0.2"
+            - name: COALESCE
+              value: "on"
+            - name: STALE_WHILE_REVALIDATE
+              value: "on"
+            - name: WARM_ON_START
+              value: "on"
+            - name: WORKERS
+              value: "8"
+            - name: DB_TIMEOUT_MS
+              value: "10000"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 150m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x02-code}

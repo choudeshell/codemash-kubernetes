@@ -1,0 +1,51 @@
+# FIX E13: remove the env: entries that shadow keys from the ConfigMap.
+# One source of truth per variable. Changing the pod template restarts the pods.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e13
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tariff-settings
+  namespace: practice-e13
+data:
+  TARIFF_REGION: "PJM-EAST"
+  TOU_BILLING_ENABLED: "true"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tariff-loader
+  namespace: practice-e13
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tariff-loader
+  template:
+    metadata:
+      labels:
+        app: tariff-loader
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: loader
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              echo "tariff-loader: loading rate schedules for region=$TARIFF_REGION"
+              echo "tariff-loader: time-of-use billing enabled=$TOU_BILLING_ENABLED"
+              sleep 3600
+          envFrom:
+            - configMapRef:
+                name: tariff-settings
+          # no env: entries for TARIFF_REGION / TOU_BILLING_ENABLED any more
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi

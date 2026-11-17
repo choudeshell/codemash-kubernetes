@@ -1,0 +1,48 @@
+# FIX E07: size limits so replicas x limit fits the quota: 3 x 128Mi = 384Mi of 512Mi.
+# The quota is FULL right now (stage 2 used all 512Mi), so a RollingUpdate deadlocks:
+# it wants to create a new pod before removing an old one, and the quota rejects that
+# new pod too. Recreate stops the old pods first, which frees the quota.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e07
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: team-billing-quota
+  namespace: practice-e07
+spec:
+  hard:
+    pods: "6"
+    requests.memory: 256Mi
+    limits.memory: 512Mi    # the whole namespace gets 512Mi of limits, total
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-render
+  namespace: practice-e07
+spec:
+  replicas: 3
+  strategy:
+    type: Recreate         # stop old pods first; they hold the quota the new ones need
+  selector:
+    matchLabels:
+      app: invoice-render
+  template:
+    metadata:
+      labels:
+        app: invoice-render
+    spec:
+      containers:
+        - name: render
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi

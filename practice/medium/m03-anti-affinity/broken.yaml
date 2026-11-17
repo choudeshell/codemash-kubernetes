@@ -1,0 +1,47 @@
+# M03: "never put two meter-gateway pods on the same node" -- as a HARD rule.
+# Required anti-affinity means the scheduler would rather leave a pod Pending forever
+# than break the rule. This cluster has exactly ONE node that accepts ordinary workloads.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m03
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-gateway
+  namespace: practice-m03
+spec:
+  replicas: 3                          # <- 3 replicas...
+  selector:
+    matchLabels:
+      app: meter-gateway
+  template:
+    metadata:
+      labels:
+        app: meter-gateway
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:   # <- ...and a HARD one-per-node rule
+            - labelSelector:
+                matchLabels:
+                  app: meter-gateway
+              topologyKey: kubernetes.io/hostname           # <- "node" is the failure domain
+      containers:
+        - name: gateway
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi

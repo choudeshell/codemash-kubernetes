@@ -1,0 +1,40 @@
+# X09 fix, step 3 of 3 (CONTRACT): only after EVERY producer is v2 (and any queued/retried v1 messages
+# have drained), remove v1 support from the consumer. Optional; many teams keep the tolerant reader forever.
+#   kubectl apply -f fixed-step3-contract.yaml && kubectl -n practice-x09 rollout status deploy/usage-aggregator
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-aggregator
+  namespace: practice-x09
+  labels: {app: usage-aggregator, exercise: x09}
+spec:
+  replicas: 3
+  minReadySeconds: 15              # each new pod must stay Ready 15s before the rollout continues
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: usage-aggregator}
+  template:
+    metadata:
+      labels: {app: usage-aggregator, exercise: x09, version: v3}
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: usage-aggregator
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/usage_aggregator.py"]
+          env:
+            - {name: PARSER, value: "v2"}   # v1 support removed
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x09-code}

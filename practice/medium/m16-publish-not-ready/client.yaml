@@ -1,0 +1,29 @@
+# M16 client: the billing portal calling tariff-lookup twice a second.
+# Prints a running tally every 10 requests, plus every error.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: portal-client
+  namespace: practice-m16
+spec:
+  containers:
+    - name: client
+      image: busybox:1.36
+      imagePullPolicy: IfNotPresent
+      command:
+        - sh
+        - -c
+        - |
+          ok=0; err=0; n=0
+          while true; do
+            n=$((n+1))
+            if out=$(wget -qO- -T 2 http://tariff-lookup/ 2>&1); then ok=$((ok+1)); else err=$((err+1)); echo "$(date +%T) ERROR: $out"; fi
+            [ $((n % 10)) -eq 0 ] && echo "$(date +%T) requests=$n ok=$ok errors=$err"
+            sleep 0.5
+          done
+      resources:
+        requests:
+          cpu: 5m
+          memory: 8Mi
+        limits:
+          memory: 16Mi

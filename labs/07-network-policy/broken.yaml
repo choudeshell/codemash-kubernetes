@@ -1,0 +1,126 @@
+# LAB 07: the platform team shipped a "secure by default" policy to every namespace.
+# It denies ALL ingress and ALL egress. Nobody added the allow rules that the apps need,
+# including the one every pod needs: DNS (UDP/TCP 53 to kube-dns in kube-system).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lab-07
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: lab-07
+spec:
+  podSelector: {}          # <- empty selector = EVERY pod in the namespace
+  policyTypes:
+    - Ingress              # <- no ingress rules listed = nothing may connect in
+    - Egress               # <- no egress rules listed = nothing may connect out, not even DNS
+---
+# tariff-api: serves tariff rates to the invoice builder.
+apiVersion: v1
+kind: Service
+metadata:
+  name: tariff-api
+  namespace: lab-07
+spec:
+  selector:
+    app: tariff-api
+  ports:
+    - name: http
+      port: 9898
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tariff-api
+  namespace: lab-07
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tariff-api
+  template:
+    metadata:
+      labels:
+        app: tariff-api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+---
+# invoice-builder: every 10s, looks up tariff-api by name, then calls it by ClusterIP.
+# Doing both separately lets you see WHICH step fails and HOW it fails.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: invoice-builder
+  namespace: lab-07
+data:
+  client.py: |
+    import os, socket, time, urllib.request
+
+    NAME = "tariff-api.lab-07.svc.cluster.local"
+    # Kubernetes injects <SVC>_SERVICE_HOST for Services that existed when the pod started.
+    IP = os.environ.get("TARIFF_API_SERVICE_HOST", "")
+
+    while True:
+        try:
+            addr = socket.gethostbyname(NAME)
+            print(f"dns  {NAME} -> {addr}")
+        except Exception as e:
+            print(f"dns  {NAME} FAILED: {e}")
+        try:
+            t0 = time.time()
+            urllib.request.urlopen(f"http://{IP}:9898/version", timeout=3).read()
+            print(f"http {IP}:9898 OK in {time.time()-t0:.2f}s")
+        except Exception as e:
+            print(f"http {IP}:9898 FAILED after {time.time()-t0:.1f}s: {e}")
+        time.sleep(10)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-builder
+  namespace: lab-07
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-builder
+  template:
+    metadata:
+      labels:
+        app: invoice-builder
+    spec:
+      containers:
+        - name: client
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/client.py"]
+          volumeMounts:
+            - name: app
+              mountPath: /app
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+      volumes:
+        - name: app
+          configMap:
+            name: invoice-builder

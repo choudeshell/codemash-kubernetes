@@ -1,0 +1,131 @@
+# M11 (fixed): hostNetwork pods must opt back in to cluster DNS explicitly.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m11
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-api
+  namespace: practice-m11
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: usage-api
+  template:
+    metadata:
+      labels:
+        app: usage-api
+    spec:
+      containers:
+        - name: podinfo
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: usage-api
+  namespace: practice-m11
+spec:
+  selector:
+    app: usage-api
+  ports:
+    - port: 80
+      targetPort: 9898
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-metrics-agent
+  namespace: practice-m11
+data:
+  agent.py: |
+    import socket, time, urllib.request, threading, http.server
+    TARGET = "usage-api.practice-m11.svc.cluster.local"
+    PORT = 39117   # high, unusual port: with hostNetwork this binds on the NODE's network
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers(); self.wfile.write(b"agent_up 1\n")
+        def log_message(self, *a): pass
+    threading.Thread(target=http.server.HTTPServer(("0.0.0.0", PORT), H).serve_forever, daemon=True).start()
+
+    print(f"meter-metrics-agent on {socket.gethostname()} listening on :{PORT}", flush=True)
+    while True:
+        try:
+            with urllib.request.urlopen(f"http://{TARGET}/", timeout=3) as r:
+                print(f"pushed node readings to {TARGET}: HTTP {r.status}", flush=True)
+        except Exception as e:
+            print(f"ERROR pushing readings to {TARGET}: {e}", flush=True)
+        time.sleep(5)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-metrics-agent
+  namespace: practice-m11
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate     # hostNetwork + a port = one pod per node; a rolling update's surge pod can't fit
+  selector:
+    matchLabels:
+      app: meter-metrics-agent
+  template:
+    metadata:
+      labels:
+        app: meter-metrics-agent
+    spec:
+      hostNetwork: true              # <- shares the node's network namespace
+      dnsPolicy: ClusterFirstWithHostNet   # <- the fix: use cluster DNS even on the host network
+      containers:
+        - name: agent
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/agent.py"]
+          ports:
+            - containerPort: 39117
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: meter-metrics-agent
+---
+# A normal pod in the same namespace, for comparison.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: toolbox
+  namespace: practice-m11
+spec:
+  containers:
+    - name: toolbox
+      image: busybox:1.36
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "86400"]
+      resources:
+        requests:
+          cpu: 5m
+          memory: 8Mi
+        limits:
+          memory: 16Mi

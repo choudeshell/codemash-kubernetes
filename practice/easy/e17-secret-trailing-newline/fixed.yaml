@@ -1,0 +1,16 @@
+# FIX E17: store the password without the newline. stringData takes plain text and
+# the API server encodes it for you, so there's no base64 step to get wrong.
+# (Equivalent from the command line:
+#    kubectl create secret generic billing-db-credentials -n practice-e17 \
+#      --from-literal=username=billing_svc --from-literal=password='Gr1dP0wer-2026'
+#  or, if you must hand-encode:  printf '%s' 'Gr1dP0wer-2026' | base64 )
+# Env vars are read once at container start, so restart billing-api after applying.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: billing-db-credentials
+  namespace: practice-e17
+type: Opaque
+stringData:
+  username: "billing_svc"
+  password: "Gr1dP0wer-2026"

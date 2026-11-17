@@ -1,0 +1,17 @@
+# FIX E15: don't hardcode a nodePort you copied. Leave nodePort out and let the
+# API server pick a free one from the range, then point the load balancer (or
+# better, an Ingress / LoadBalancer Service) at whatever was assigned.
+apiVersion: v1
+kind: Service
+metadata:
+  name: portal-v2
+  namespace: practice-e15
+spec:
+  type: NodePort
+  selector:
+    app: portal
+    version: v2
+  ports:
+    - port: 80
+      targetPort: 9898
+      # no nodePort: the API server allocates a free one

@@ -1,0 +1,312 @@
+# X06: one slow dependency starves everything. Namespace practice-x06:
+#   billrun (load) --> billing-api (8 worker threads, shared by ALL routes)
+#                         /invoice      : pure CPU, ~5ms, touches nothing else
+#                         /invoice/pdf  : calls pdf-renderer (no timeout, no bulkhead)
+#                      --> pdf-renderer (RENDER_MS per PDF)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-x06
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: x06-code
+  namespace: practice-x06
+data:
+  billing_api.py: |
+    # billing-api: a classic thread-pool server (think Tomcat maxThreads, gunicorn sync workers,
+    # a .NET thread pool, a fixed JDBC pool). Every request, on every route, needs one of WORKERS.
+    import json, os, threading, time, urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+    from urllib.parse import urlparse
+
+    WORKERS        = int(os.environ.get("WORKERS", "8"))
+    PDF_URL        = os.environ.get("PDF_URL", "http://pdf-renderer:8080/render")
+    PDF_TIMEOUT_MS = int(os.environ.get("PDF_TIMEOUT_MS", "0"))     # 0 = no timeout (wait forever)
+    BULKHEAD_SLOTS = int(os.environ.get("BULKHEAD_SLOTS", "0"))     # 0 = off: PDF calls may use every worker
+
+    pdf_slots = threading.BoundedSemaphore(BULKHEAD_SLOTS) if BULKHEAD_SLOTS > 0 else None
+
+    lock = threading.Lock()
+    win = {}; lat = {"/invoice": [], "/invoice/pdf": []}
+    busy = {"/invoice": 0, "/invoice/pdf": 0, "/healthz": 0, "other": 0}
+    queued = [0]
+
+    def inc(k, n=1):
+        with lock: win[k] = win.get(k, 0) + n
+
+    def p95(xs):
+        xs = sorted(xs); return int(xs[int(len(xs) * 0.95)]) if xs else 0
+
+    def reporter():
+        while True:
+            time.sleep(5)
+            with lock:
+                w, l = dict(win), {k: list(v) for k, v in lat.items()}
+                win.clear(); [v.clear() for v in lat.values()]
+                b, q = dict(busy), queued[0]
+            r = lambda k: w.get(k, 0) / 5
+            print(f"pool busy={sum(b.values())}/{WORKERS} (pdf={b['/invoice/pdf']} invoice={b['/invoice']} health={b['/healthz']}) queued={q:<4}"
+                  f" | /invoice ok={r('inv_ok'):5.1f}/s p95={p95(l['/invoice']):>6}ms"
+                  f" | /pdf ok={r('pdf_ok'):4.1f}/s timeout={r('pdf_timeout'):4.1f}/s shed={r('pdf_shed'):4.1f}/s p95={p95(l['/invoice/pdf']):>6}ms"
+                  f" | bulkhead={'%d slots' % BULKHEAD_SLOTS if pdf_slots else 'off'} pdf_timeout={PDF_TIMEOUT_MS or 'none'}", flush=True)
+
+    class PoolServer(HTTPServer):
+        """HTTPServer whose requests run on a FIXED pool of WORKERS threads. Extra requests wait in line."""
+        request_queue_size = 512
+        def __init__(self, *a):
+            super().__init__(*a)
+            self.pool = ThreadPoolExecutor(max_workers=WORKERS)
+        def process_request(self, request, addr):
+            with lock: queued[0] += 1
+            self.pool.submit(self.work, request, addr, time.time())
+        def work(self, request, addr, t_enq):
+            with lock: queued[0] -= 1
+            try:
+                request.settimeout(10)
+                self.RequestHandlerClass(request, addr, self, t_enq)
+            except Exception:
+                pass
+            finally:
+                self.shutdown_request(request)
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+        def __init__(self, request, addr, server, t_enq):
+            self.t_enq = t_enq
+            super().__init__(request, addr, server)
+        def log_message(self, *a): pass
+        def reply(self, code, obj):
+            body = json.dumps(obj).encode()
+            try:
+                self.send_response(code); self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            except OSError:
+                pass                                # caller gave up long ago
+        def do_GET(self):
+            path = urlparse(self.path).path
+            route = path if path in busy else "other"
+            with lock: busy[route] += 1
+            try:
+                self.route(path)
+            finally:
+                with lock: busy[route] -= 1
+                if path in lat:
+                    with lock: lat[path].append((time.time() - self.t_enq) * 1000)   # includes time spent queued
+        def route(self, path):
+            if path == "/healthz":
+                return self.reply(200, {"ok": True})
+            if path == "/invoice":
+                total = sum(i * 0.0825 for i in range(20000))          # ~5ms of "tariff math"
+                inc("inv_ok"); return self.reply(200, {"invoice": "INV-2026-10", "total": round(total, 2)})
+            if path == "/invoice/pdf":
+                return self.pdf()
+            self.reply(404, {"error": "not found"})
+
+        # ---------------------------------------------------------------- the interesting part
+        def pdf(self):
+            if pdf_slots and not pdf_slots.acquire(blocking=False):
+                inc("pdf_shed")                                         # bulkhead full: fail fast,
+                return self.reply(503, {"error": "pdf busy, retry later"})  # don't take a worker hostage
+            try:
+                timeout = PDF_TIMEOUT_MS / 1000 if PDF_TIMEOUT_MS else None   # None = block forever
+                with urllib.request.urlopen(PDF_URL, timeout=timeout) as r:
+                    r.read()
+                inc("pdf_ok"); self.reply(200, {"pdf": "INV-2026-10.pdf"})
+            except Exception as e:
+                inc("pdf_timeout"); self.reply(504, {"error": f"pdf-renderer: {e}"})
+            finally:
+                if pdf_slots: pdf_slots.release()
+
+    threading.Thread(target=reporter, daemon=True).start()
+    print(f"billing-api: workers={WORKERS} bulkhead={BULKHEAD_SLOTS or 'off'} pdf_timeout_ms={PDF_TIMEOUT_MS or 'none'}", flush=True)
+    PoolServer(("0.0.0.0", 8080), H).serve_forever()
+
+  pdf_renderer.py: |
+    # pdf-renderer: renders invoice PDFs. Usually ~300ms. RENDER_MS is the fault knob.
+    import os, time
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+    RENDER_MS = int(os.environ.get("RENDER_MS", "300"))
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            if self.path != "/healthz": time.sleep(RENDER_MS / 1000)
+            self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers()
+            try: self.wfile.write(b"ok")
+            except OSError: pass
+    class S(ThreadingHTTPServer): daemon_threads = True; request_queue_size = 512
+    print(f"pdf-renderer: RENDER_MS={RENDER_MS}", flush=True)
+    S(("0.0.0.0", 8080), H).serve_forever()
+
+  billrun.py: |
+    # billrun: the month-end bill run. Open-loop load: INVOICE_RPS invoice lookups/s and
+    # PDF_RPS PDF downloads/s, whatever happens to the server. Client timeout CLIENT_TIMEOUT_S.
+    import os, threading, time, urllib.request
+    BASE = os.environ.get("TARGET", "http://billing-api:8080")
+    INVOICE_RPS, PDF_RPS = float(os.environ.get("INVOICE_RPS", "20")), float(os.environ.get("PDF_RPS", "2"))
+    TIMEOUT = float(os.environ.get("CLIENT_TIMEOUT_S", "5"))
+    lock = threading.Lock(); win = {}; lat = {"inv": [], "pdf": []}
+    gate = threading.BoundedSemaphore(400)            # never more than 400 requests in flight
+    def inc(k):
+        with lock: win[k] = win.get(k, 0) + 1
+    def hit(kind, path):
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(BASE + path, timeout=TIMEOUT) as r: r.read()
+            inc(kind + "_ok")
+            with lock: lat[kind].append((time.time() - t0) * 1000)
+        except urllib.error.HTTPError as e:
+            inc(f"{kind}_{e.code}")
+        except Exception:
+            inc(kind + "_timeout")
+        finally:
+            gate.release()
+    def fire(kind, path, rps):
+        nxt = time.time()
+        while True:
+            nxt += 1 / rps; time.sleep(max(0, nxt - time.time()))
+            if gate.acquire(blocking=False):
+                threading.Thread(target=hit, args=(kind, path), daemon=True).start()
+            else:
+                inc(kind + "_timeout")
+    def p95(xs):
+        xs = sorted(xs); return int(xs[int(len(xs) * 0.95)]) if xs else 0
+    threading.Thread(target=fire, args=("inv", "/invoice", INVOICE_RPS), daemon=True).start()
+    threading.Thread(target=fire, args=("pdf", "/invoice/pdf", PDF_RPS), daemon=True).start()
+    print(f"billrun: {INVOICE_RPS}/s /invoice + {PDF_RPS}/s /invoice/pdf, client timeout {TIMEOUT}s", flush=True)
+    while True:
+        time.sleep(5)
+        with lock:
+            w, l = dict(win), {k: list(v) for k, v in lat.items()}; win.clear(); lat["inv"].clear(); lat["pdf"].clear()
+        r = lambda k: w.get(k, 0) / 5
+        inv_ok, inv_bad = r("inv_ok"), sum(v for k, v in w.items() if k.startswith("inv_") and k != "inv_ok") / 5
+        print(f"billrun /invoice ok={inv_ok:5.1f}/s failed={inv_bad:5.1f}/s success={100 * inv_ok / max(inv_ok + inv_bad, 0.01):5.1f}% p95={p95(l['inv']):>5}ms"
+              f" | /pdf ok={r('pdf_ok'):4.1f}/s 503={r('pdf_503'):4.1f}/s 504={r('pdf_504'):4.1f}/s timeout={r('pdf_timeout'):4.1f}/s", flush=True)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-api
+  namespace: practice-x06
+  labels: {app: billing-api, exercise: x06}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: billing-api}
+  template:
+    metadata:
+      labels: {app: billing-api, exercise: x06}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: billing-api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/billing_api.py"]
+          env:
+            - {name: WORKERS, value: "8"}
+            - {name: PDF_TIMEOUT_MS, value: "0"}      # 0 = no timeout
+            - {name: BULKHEAD_SLOTS, value: "0"}      # 0 = off
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x06-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: billing-api
+  namespace: practice-x06
+spec:
+  selector: {app: billing-api}
+  ports: [{port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pdf-renderer
+  namespace: practice-x06
+  labels: {app: pdf-renderer, exercise: x06}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: pdf-renderer}
+  template:
+    metadata:
+      labels: {app: pdf-renderer, exercise: x06}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: pdf-renderer
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/pdf_renderer.py"]
+          env:
+            - {name: RENDER_MS, value: "300"}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x06-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pdf-renderer
+  namespace: practice-x06
+spec:
+  selector: {app: pdf-renderer}
+  ports: [{port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billrun
+  namespace: practice-x06
+  labels: {app: billrun, exercise: x06}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: billrun}
+  template:
+    metadata:
+      labels: {app: billrun, exercise: x06}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: billrun
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/billrun.py"]
+          env:
+            - {name: INVOICE_RPS, value: "20"}
+            - {name: PDF_RPS, value: "2"}
+            - {name: CLIENT_TIMEOUT_S, value: "5"}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x06-code}

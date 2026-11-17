@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rate-engine
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rate-engine
+  template:
+    metadata:
+      labels:
+        app: rate-engine
+    spec:
+      containers:
+        - name: engine
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 48Gi
+            limits:
+              memory: 48Gi

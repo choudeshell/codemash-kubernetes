@@ -1,0 +1,100 @@
+# E14: the meter-reads API was written and tested on a laptop, where it
+# listens on 127.0.0.1. Inside a container, 127.0.0.1 is the pod's OWN loopback:
+# the kubelet's probes and the Service come in on the pod IP, and nothing listens there.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e14
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-reads-app
+  namespace: practice-e14
+data:
+  server.py: |
+    import json, os
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    HOST = os.environ.get("BIND_HOST", "127.0.0.1")
+    PORT = int(os.environ.get("PORT", "8080"))
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/healthz":
+                body = b"ok"
+            else:
+                body = json.dumps({"meter": "MTR-0042", "kwh": 1312.5, "period": "2026-09"}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            print("request:", fmt % args, flush=True)
+
+    print(f"meter-reads API listening on http://{HOST}:{PORT}", flush=True)
+    HTTPServer((HOST, PORT), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-reads
+  namespace: practice-e14
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-reads
+  template:
+    metadata:
+      labels:
+        app: meter-reads
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/server.py"]
+          env:
+            - name: BIND_HOST
+              value: "127.0.0.1"         # <- the laptop default. Only reachable from inside the pod.
+            - name: PORT
+              value: "8080"
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: app
+              mountPath: /app
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+      volumes:
+        - name: app
+          configMap:
+            name: meter-reads-app
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: meter-reads
+  namespace: practice-e14
+spec:
+  selector:
+    app: meter-reads
+  ports:
+    - port: 8080
+      targetPort: 8080

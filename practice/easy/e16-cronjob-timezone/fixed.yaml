@@ -1,0 +1,40 @@
+# FIX E16: say which midnight you mean. spec.timeZone takes an IANA zone name
+# (stable since Kubernetes 1.27). Daylight saving time is handled for you.
+# CodeMash is in Ohio, so the example uses America/New_York.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e16
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: invoice-export
+  namespace: practice-e16
+spec:
+  schedule: "0 0 * * *"
+  timeZone: "America/New_York"         # midnight Eastern, EDT or EST
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: export
+              image: busybox:1.36
+              imagePullPolicy: IfNotPresent
+              command:
+                - sh
+                - -c
+                - |
+                  echo "invoice-export: container clock says $(date '+%Y-%m-%d %H:%M:%S %Z')"
+                  echo "invoice-export: exporting invoices for meter reads up to now"
+              resources:
+                requests:
+                  cpu: 5m
+                  memory: 8Mi

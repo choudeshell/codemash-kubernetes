@@ -1,0 +1,241 @@
+# X10: reconnect storm. Namespace practice-x10:
+#   rates-client x3 (60 long-lived TCP streams each = 180) --> rates-stream (1 pod, single event loop)
+# Each new connection costs the server ~30ms of CPU (think: TLS handshake + auth + loading the
+# subscriber's tariff set). The server's CPU limit is 250m, so it can admit ~8 new connections/s.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-x10
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: x10-code
+  namespace: practice-x10
+data:
+  rates_stream.py: |
+    # rates-stream: pushes live tariff prices to subscribers over long-lived TCP connections.
+    # ONE event loop handles everything: accepts, handshakes, the 1s price ticks AND /healthz.
+    import os, random, selectors, socket, threading, time
+    HANDSHAKE_MS   = float(os.environ.get("HANDSHAKE_CPU_MS", "30"))  # CPU per new connection
+    BACKLOG        = int(os.environ.get("LISTEN_BACKLOG", "128"))
+    ADMIT_PER_S    = float(os.environ.get("ADMIT_PER_S", "0"))       # 0 = admit everything
+    sel = selectors.DefaultSelector()
+    subs = set(); stats = {"handshakes": 0, "wasted": 0, "busy": 0, "lag_max": 0.0}; lock = threading.Lock()
+    tokens = [ADMIT_PER_S]; last_refill = [time.time()]
+
+    def burn_cpu(ms):                                   # stand-in for TLS + auth + loading tariff set
+        end = time.thread_time() + ms / 1000
+        x = 0
+        while time.thread_time() < end: x += 1
+
+    def peer_gone(c):
+        try: return c.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except BlockingIOError: return False
+        except OSError: return True
+
+    # ---------------------------------------------------------------- the interesting part
+    def on_accept(lsock):
+        while True:                                     # drain the accept queue
+            try: c, _ = lsock.accept()
+            except BlockingIOError: return
+            if ADMIT_PER_S:                             # admission control: cheap "come back later"
+                now = time.time()
+                tokens[0] = min(ADMIT_PER_S, tokens[0] + (now - last_refill[0]) * ADMIT_PER_S); last_refill[0] = now
+                if tokens[0] < 1:
+                    try: c.send(f"BUSY retry-after={random.randint(2, 6)}\n".encode())
+                    except OSError: pass
+                    c.close(); stats["busy"] += 1; continue
+                tokens[0] -= 1
+                if peer_gone(c): c.close(); stats["wasted"] += 1; continue   # don't pay for clients who left
+            burn_cpu(HANDSHAKE_MS)                      # expensive handshake, done inline
+            stats["handshakes"] += 1
+            try:
+                c.sendall(b"HELLO rates-stream v1\n"); c.setblocking(False); subs.add(c)
+            except OSError:
+                stats["wasted"] += 1; c.close()         # client gave up while we were working on it
+
+    def on_health(hsock):
+        try: c, _ = hsock.accept()
+        except BlockingIOError: return
+        try:
+            c.settimeout(0.5); c.recv(1024)
+            c.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        except OSError: pass
+        c.close()
+
+    def listen(port, backlog):
+        s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", port)); s.listen(backlog); s.setblocking(False); return s
+
+    heartbeat = [time.time(), True]                     # [when the loop last woke up, is it idle in select()?]
+    def stall_sampler():                                # how long has the loop been busy without coming back?
+        while True:
+            time.sleep(0.1)
+            if not heartbeat[1]: stats["lag_max"] = max(stats["lag_max"], time.time() - heartbeat[0])
+
+    def reporter():
+        while True:
+            time.sleep(5)
+            with lock: s = dict(stats); stats.update(handshakes=0, wasted=0, busy=0, lag_max=0.0)
+            print(f"rates-stream connected={len(subs):<4} handshakes={s['handshakes'] / 5:5.1f}/s wasted={s['wasted'] / 5:5.1f}/s"
+                  f" busy-rejected={s['busy'] / 5:5.1f}/s event-loop-stalled-max={int(s['lag_max'] * 1000)}ms", flush=True)
+
+    sel.register(listen(9000, BACKLOG), selectors.EVENT_READ, on_accept)
+    sel.register(listen(8080, 64), selectors.EVENT_READ, on_health)
+    threading.Thread(target=reporter, daemon=True).start(); threading.Thread(target=stall_sampler, daemon=True).start()
+    print(f"rates-stream: handshake={HANDSHAKE_MS}ms CPU, backlog={BACKLOG}, admission={'%g/s' % ADMIT_PER_S if ADMIT_PER_S else 'off'}", flush=True)
+    seq, next_tick = 0, time.time() + 1
+    while True:
+        heartbeat[1] = True
+        events = sel.select(timeout=max(0, next_tick - time.time()))
+        heartbeat[0], heartbeat[1] = time.time(), False
+        for key, _ in events:
+            key.data(key.fileobj)
+        if time.time() >= next_tick:                    # 1s price tick to every subscriber
+            seq += 1; next_tick = time.time() + 1
+            msg = f"RATE TOU-A {0.14 + random.random() / 100:.4f} seq={seq}\n".encode()
+            for c in list(subs):
+                try: c.send(msg)
+                except OSError: subs.discard(c); c.close()
+
+  rates_client.py: |
+    # rates-client: CONNS subscribers (one thread each), each holding one long-lived stream.
+    import os, random, socket, threading, time
+    HOST, PORT = os.environ.get("SERVER", "rates-stream"), 9000
+    CONNS = int(os.environ.get("CONNS", "60"))
+    RECONNECT = os.environ.get("RECONNECT", "fixed")          # fixed | backoff
+    FIXED_DELAY_S = float(os.environ.get("FIXED_DELAY_S", "1"))
+    BASE_S, CAP_S = float(os.environ.get("BACKOFF_BASE_S", "0.5")), float(os.environ.get("BACKOFF_CAP_S", "30"))
+    HELLO_TIMEOUT_S = float(os.environ.get("HELLO_TIMEOUT_S", "5"))
+    lock = threading.Lock(); connected = [0]; win = {}
+    def inc(k):
+        with lock: win[k] = win.get(k, 0) + 1
+
+    # ---------------------------------------------------------------- the interesting part
+    def delay(attempt, retry_after=None):
+        if retry_after:                                       # server told us when to come back
+            return retry_after + random.uniform(0, retry_after)
+        if RECONNECT == "fixed":
+            return FIXED_DELAY_S                              # everyone waits exactly 1s... together
+        return random.uniform(0, min(CAP_S, BASE_S * 2 ** attempt))   # exponential backoff, FULL jitter
+
+    def subscriber(i):
+        time.sleep(i * 0.5)                                   # subscribers come online gradually
+        attempt = 0
+        while True:
+            s = socket.socket(); s.settimeout(3); retry_after = None; phase = "connect"
+            try:
+                inc("attempts"); s.connect((HOST, PORT))
+                phase = "hello"; s.settimeout(HELLO_TIMEOUT_S)
+                f = s.makefile("rb")
+                hello = f.readline()
+                if hello.startswith(b"BUSY"):
+                    retry_after = int(hello.split(b"=")[1]); raise ConnectionError("busy")
+                if not hello.startswith(b"HELLO"): raise ConnectionError("closed during handshake")
+                phase = "stream"; t_conn = time.time(); s.settimeout(5)
+                with lock: connected[0] += 1
+                while True:                                   # stream prices until something breaks
+                    if not f.readline(): raise ConnectionError("server closed stream")
+                    if time.time() - t_conn > 10: attempt = 0 # healthy for 10s: reset backoff
+            except Exception as e:
+                inc("busy" if retry_after else "dropped" if phase == "stream" else "hello-timeout" if phase == "hello"
+                    else "refused" if isinstance(e, ConnectionRefusedError) else "connect-failed")
+            finally:
+                if phase == "stream":
+                    with lock: connected[0] -= 1
+                s.close()
+            time.sleep(delay(attempt, retry_after)); attempt += 1
+
+    for i in range(CONNS): threading.Thread(target=subscriber, args=(i,), daemon=True).start()
+    print(f"rates-client: {CONNS} subscribers, reconnect={RECONNECT}", flush=True)
+    while True:
+        time.sleep(5)
+        with lock: w = dict(win); win.clear(); c = connected[0]
+        print(f"rates-client connected={c:>2}/{CONNS} connect-attempts={w.get('attempts', 0) / 5:5.1f}/s"
+              f" | dropped={w.get('dropped', 0)} hello-timeout={w.get('hello-timeout', 0)} refused={w.get('refused', 0)}"
+              f" connect-failed={w.get('connect-failed', 0)} busy={w.get('busy', 0)}", flush=True)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rates-stream
+  namespace: practice-x10
+  labels: {app: rates-stream, exercise: x10}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: rates-stream}
+  template:
+    metadata:
+      labels: {app: rates-stream, exercise: x10}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: rates-stream
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/rates_stream.py"]
+          env:
+            - {name: HANDSHAKE_CPU_MS, value: "30"}
+            - {name: LISTEN_BACKLOG, value: "128"}
+            - {name: ADMIT_PER_S, value: "0"}          # 0 = no admission control
+          ports:
+            - {name: stream, containerPort: 9000}
+            - {name: health, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 2
+            timeoutSeconds: 1
+          livenessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x10-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rates-stream
+  namespace: practice-x10
+spec:
+  selector: {app: rates-stream}
+  ports: [{name: stream, port: 9000, targetPort: stream}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rates-client
+  namespace: practice-x10
+  labels: {app: rates-client, exercise: x10}
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: rates-client}
+  template:
+    metadata:
+      labels: {app: rates-client, exercise: x10}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: rates-client
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/rates_client.py"]
+          env:
+            - {name: CONNS, value: "60"}
+            - {name: RECONNECT, value: "fixed"}        # fixed 1s delay, no jitter
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {cpu: 150m, memory: 96Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x10-code}

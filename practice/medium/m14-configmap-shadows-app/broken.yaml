@@ -1,0 +1,53 @@
+# M14: the meter-portal team wants podinfo to read a config file, so they put
+# config.yaml in a ConfigMap and mounted it "next to the binary" so the app finds it
+# in its working directory. The image hasn't changed. The command hasn't changed.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m14
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-portal-config
+  namespace: practice-m14
+data:
+  config.yaml: |
+    ui-message: "Meter portal: October reads are open"
+    ui-color: "#2e7d32"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-portal
+  namespace: practice-m14
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: meter-portal
+  template:
+    metadata:
+      labels:
+        app: meter-portal
+    spec:
+      containers:
+        - name: podinfo
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898", "--config-path=/home/app"]
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /home/app        # <- the image's WORKDIR, where ./podinfo lives
+      volumes:
+        - name: config
+          configMap:
+            name: meter-portal-config

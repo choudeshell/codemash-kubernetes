@@ -1,0 +1,56 @@
+# E19: the monthly usage rollup is a script: aggregate, write the report, exit 0.
+# It was deployed as a Deployment because "that's how we deploy things".
+# A Deployment's pods have restartPolicy: Always, so when the script finishes
+# successfully, the kubelet starts it again... and again... with growing back-off.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e19
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rollup-script
+  namespace: practice-e19
+data:
+  rollup.py: |
+    import time
+    print("monthly-rollup: aggregating interval reads for 2026-09", flush=True)
+    time.sleep(2)
+    print("monthly-rollup: 1284 meters, 3.92 GWh total, 0 gaps", flush=True)
+    print("monthly-rollup: wrote report usage-rollup-2026-09.csv", flush=True)
+    print("monthly-rollup: done", flush=True)
+    # script ends here: exit code 0
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: monthly-rollup
+  namespace: practice-e19
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: monthly-rollup
+  template:
+    metadata:
+      labels:
+        app: monthly-rollup
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: rollup
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/rollup.py"]
+          volumeMounts:
+            - name: app
+              mountPath: /app
+          resources:
+            requests:
+              cpu: 5m
+              memory: 24Mi
+      volumes:
+        - name: app
+          configMap:
+            name: rollup-script

@@ -1,0 +1,73 @@
+# M18 (fixed): when an HPA owns the replica count, the manifest says nothing about it.
+# (Read the README before applying: removing the field from a live object has a one-time gotcha.)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m18
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-api
+  namespace: practice-m18
+spec:
+  # no replicas: field. The HPA is the only owner of the replica count.
+  selector:
+    matchLabels:
+      app: usage-api
+  template:
+    metadata:
+      labels:
+        app: usage-api
+    spec:
+      containers:
+        - name: podinfo
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9898
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: usage-api
+  namespace: practice-m18
+spec:
+  selector:
+    app: usage-api
+  ports:
+    - port: 80
+      targetPort: 9898
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: usage-api
+  namespace: practice-m18
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: usage-api
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50

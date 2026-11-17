@@ -1,0 +1,45 @@
+# X06 fix: same code, two flags on billing-api.
+#   BULKHEAD_SLOTS=2   -> at most 2 of the 8 workers may be inside a pdf-renderer call; the 3rd gets an instant 503
+#   PDF_TIMEOUT_MS=3000 -> a PDF call can hold a worker for at most 3s
+# pdf-renderer is NOT touched: it is still slow. The fix is about containing it, not curing it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-api
+  namespace: practice-x06
+  labels: {app: billing-api, exercise: x06}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: billing-api}
+  template:
+    metadata:
+      labels: {app: billing-api, exercise: x06}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: billing-api
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/billing_api.py"]
+          env:
+            - {name: WORKERS, value: "8"}
+            - {name: PDF_TIMEOUT_MS, value: "3000"}   # FIX: never wait longer than the caller would
+            - {name: BULKHEAD_SLOTS, value: "2"}      # FIX: PDF calls may hold at most 2 of the 8 workers
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x06-code}

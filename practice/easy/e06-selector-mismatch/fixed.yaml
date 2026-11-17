@@ -1,0 +1,31 @@
+# FIX E06: template labels must satisfy the selector. (Extra template labels are fine.)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e06
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: site-sync
+  namespace: practice-e06
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: site-sync
+  template:
+    metadata:
+      labels:
+        app: site-sync
+        role: worker              # extra labels are allowed; the selector only needs a subset
+    spec:
+      containers:
+        - name: sync
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi

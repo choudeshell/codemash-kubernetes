@@ -1,0 +1,72 @@
+# M08: a 3-member replicated ledger (the store behind invoice history).
+# Each member finds its peers by stable per-pod DNS names:
+#   ledger-0.ledger-headless.practice-m08.svc.cluster.local, ledger-1..., ledger-2...
+# Those names exist only when the StatefulSet's serviceName refers to a real
+# (headless) Service. The original chart had two Services: "ledger" for clients and
+# "ledger-headless" for peers. During a "cleanup" someone deleted the one that
+# "looked like a duplicate".
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m08
+---
+# The client-facing Service. Fine as it is: clients don't care which member answers.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger
+  namespace: practice-m08
+spec:
+  selector:
+    app: ledger
+  ports:
+    - name: client
+      port: 7000
+---
+# <- the "ledger-headless" Service used to be here. It's gone.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ledger
+  namespace: practice-m08
+spec:
+  serviceName: ledger-headless   # <- the governing Service. It doesn't exist, and nothing complains.
+  replicas: 3
+  podManagementPolicy: Parallel  # start all three at once (the default starts them one by one)
+  selector:
+    matchLabels:
+      app: ledger
+  template:
+    metadata:
+      labels:
+        app: ledger
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: ledger
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              echo "$(hostname) starting, discovering peers"
+              while true; do
+                for i in 0 1 2; do
+                  peer="ledger-$i.ledger-headless.practice-m08.svc.cluster.local"
+                  addr=$(nslookup "$peer" 2>/dev/null | awk '/^Address: /{print $2}' | tail -1)
+                  if [ -n "$addr" ]; then
+                    echo "peer $peer -> $addr OK"
+                  else
+                    echo "peer $peer UNRESOLVED, cannot form quorum"
+                  fi
+                done
+                sleep 10
+              done
+          ports:
+            - name: peer
+              containerPort: 7000
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi

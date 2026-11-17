@@ -1,0 +1,16 @@
+# FIX M08: create the governing Service the StatefulSet names in spec.serviceName,
+# and make it headless. (spec.serviceName is immutable, so "point the StatefulSet
+# at the other Service" would mean deleting and recreating the StatefulSet.)
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-headless          # must match the StatefulSet's spec.serviceName exactly
+  namespace: practice-m08
+spec:
+  clusterIP: None                # headless: no virtual IP; DNS returns pod IPs and per-pod records
+  publishNotReadyAddresses: true # peers must find each other BEFORE they're Ready (to form a quorum)
+  selector:
+    app: ledger
+  ports:
+    - name: peer
+      port: 7000

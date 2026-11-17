@@ -1,0 +1,69 @@
+# M02: the meter-ingest gateway must "never go down", so someone wrote a
+# PodDisruptionBudget that requires ALL replicas to be available at all times.
+# minAvailable == replicas means the budget allows ZERO voluntary disruptions.
+# A node drain is a voluntary disruption. It will wait for permission forever.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-m02
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: meter-ingest
+  namespace: practice-m02
+spec:
+  minAvailable: 2                # <- equal to replicas: ALLOWED DISRUPTIONS = 0
+  selector:
+    matchLabels:
+      app: meter-ingest
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-ingest
+  namespace: practice-m02
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meter-ingest
+  template:
+    metadata:
+      labels:
+        app: meter-ingest
+        exercise: m02               # used to target ONLY these pods when draining
+    spec:
+      # Prefer the general node (where they start), but allow the batch node so
+      # evicted replicas have somewhere to go during maintenance.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: tier
+                    operator: In
+                    values: ["general"]
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: batch
+          effect: NoSchedule
+      containers:
+        - name: ingest
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi

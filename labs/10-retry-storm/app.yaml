@@ -1,0 +1,494 @@
+# LAB 10: retry storm. Four pieces in namespace lab-10:
+#   loadgen --5 req/s--> edge --> orders --> pricing (2 workers x 50ms = ~40 quotes/s)
+# Every client tier uses the "obvious" defaults: 3 immediate retries, 3s timeout, no breaker.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lab-10
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: x01-code
+  namespace: lab-10
+data:
+  common.py: |
+    # Shared plumbing: counters, a 5s summary line, a JSON /stats endpoint.
+    import json, os, threading, time
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+    REPORT_S = float(os.environ.get("REPORT_SECONDS", "5"))
+
+    class Stats:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.win, self.lat, self.total, self.last = {}, [], {}, {}
+        def inc(self, k, n=1):
+            with self.lock:
+                self.win[k] = self.win.get(k, 0) + n
+                self.total[k] = self.total.get(k, 0) + n
+        def latency(self, ms):
+            with self.lock:
+                self.lat.append(ms)
+        def roll(self):
+            with self.lock:
+                win, lat = self.win, sorted(self.lat)
+                self.win, self.lat = {}, []
+            snap = {k: round(v / REPORT_S, 1) for k, v in win.items()}
+            pct = lambda p: int(lat[min(len(lat) - 1, int(len(lat) * p))]) if lat else 0
+            snap["p50_ms"], snap["p99_ms"] = pct(0.50), pct(0.99)
+            self.last = snap
+            return snap
+
+    def reporter(stats, fmt):
+        """Every REPORT_S seconds print one line. fmt(snapshot) -> str."""
+        def loop():
+            while True:
+                time.sleep(REPORT_S)
+                print(fmt(stats.roll()), flush=True)
+        threading.Thread(target=loop, daemon=True).start()
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 1024      # don't let the kernel backlog be the bottleneck
+
+    class Base(BaseHTTPRequestHandler):
+        def reply(self, code, obj):
+            body = json.dumps(obj).encode()
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass                   # the caller already gave up on us
+        def log_message(self, *a):
+            pass
+  tier.py: |
+    # tier: a service that calls one upstream. Used by both `edge` and `orders`.
+    # Every resilience behaviour is an env flag so you can flip it without a code change.
+    import collections, json, os, random, threading, time, urllib.request
+    from urllib.parse import urlparse
+    from common import Stats, reporter, Server, Base
+
+    NAME        = os.environ.get("NAME", "tier")
+    UPSTREAM    = os.environ["UPSTREAM"]
+    TIMEOUT_MS  = int(os.environ.get("TIMEOUT_MS", "3000"))   # per attempt
+    RETRIES     = int(os.environ.get("RETRIES", "3"))         # extra attempts after the first
+    BACKOFF_MS  = int(os.environ.get("BACKOFF_MS", "0"))      # 0 = retry immediately
+    RETRY_BUDGET = float(os.environ.get("RETRY_BUDGET", "0")) # 0 = unlimited; 0.1 = retries <= 10% of requests
+    BREAKER     = os.environ.get("CIRCUIT_BREAKER", "off") == "on"
+    CB_MIN      = int(os.environ.get("CB_MIN_CALLS", "10"))
+    CB_RATE     = float(os.environ.get("CB_ERROR_RATE", "0.5"))
+    CB_WINDOW_S = float(os.environ.get("CB_WINDOW_SECONDS", "10"))
+    CB_OPEN_S   = float(os.environ.get("CB_OPEN_SECONDS", "5"))
+    FALLBACK    = os.environ.get("FALLBACK", "off") == "on"
+
+    stats = Stats()
+
+    class RetryBudget:
+        """Token bucket: every request deposits RETRY_BUDGET tokens, every retry spends 1."""
+        def __init__(self, ratio, cap=10.0):
+            self.ratio, self.cap, self.tokens, self.lock = ratio, cap, cap, threading.Lock()
+        def deposit(self):
+            with self.lock: self.tokens = min(self.cap, self.tokens + self.ratio)
+        def withdraw(self):
+            with self.lock:
+                if self.tokens >= 1: self.tokens -= 1; return True
+                return False
+
+    class Breaker:
+        """CLOSED -> OPEN when >= CB_RATE of the last CB_WINDOW_S calls failed (min CB_MIN calls).
+           OPEN fails fast for CB_OPEN_S, then HALF_OPEN lets exactly one probe through."""
+        def __init__(self):
+            self.state, self.opened_at, self.probing = "CLOSED", 0.0, False
+            self.calls, self.lock = collections.deque(), threading.Lock()
+        def allow(self):
+            with self.lock:
+                if self.state == "OPEN" and time.time() - self.opened_at >= CB_OPEN_S:
+                    self._move("HALF_OPEN")
+                if self.state == "CLOSED": return "call"
+                if self.state == "HALF_OPEN" and not self.probing:
+                    self.probing = True; return "probe"       # exactly one trial request
+                return None                                   # fail fast, don't touch upstream
+        def record(self, ok, kind):
+            with self.lock:
+                now = time.time()
+                if kind == "probe":
+                    self.probing = False
+                    self._move("CLOSED" if ok else "OPEN", "(probe " + ("ok)" if ok else "failed)")); return
+                if self.state != "CLOSED": return
+                self.calls.append((now, ok))
+                while self.calls and self.calls[0][0] < now - CB_WINDOW_S: self.calls.popleft()
+                fails = sum(1 for _, good in self.calls if not good)
+                if len(self.calls) >= CB_MIN and fails / len(self.calls) >= CB_RATE:
+                    self._move("OPEN", f"{fails}/{len(self.calls)} calls failed in {CB_WINDOW_S:.0f}s")
+        def _move(self, to, why=""):
+            print(f"*** breaker {self.state} -> {to} {why}", flush=True)
+            self.state = to
+            if to == "OPEN": self.opened_at = time.time()
+            if to == "CLOSED": self.calls.clear()
+
+    breaker = Breaker() if BREAKER else None
+    budget = RetryBudget(RETRY_BUDGET) if RETRY_BUDGET > 0 else None
+    last_good = {"body": None}
+
+    def call_upstream():
+        with urllib.request.urlopen(UPSTREAM, timeout=TIMEOUT_MS / 1000) as r:
+            return json.loads(r.read())
+
+    class H(Base):
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/healthz":
+                return self.reply(200, {"ok": True})
+            if path == "/stats":
+                return self.reply(200, dict(stats.last, breaker=breaker.state if breaker else "none"))
+            t0 = time.time()
+            stats.inc("in")
+            if budget: budget.deposit()
+            for attempt in range(RETRIES + 1):
+                if attempt > 0:
+                    if budget and not budget.withdraw():
+                        stats.inc("budget_denied"); break
+                    if BACKOFF_MS:   # exponential backoff with full jitter
+                        time.sleep(random.uniform(0, BACKOFF_MS * 2 ** (attempt - 1)) / 1000)
+                kind = breaker.allow() if breaker else "call"
+                if kind is None:
+                    stats.inc("short_circuit"); break
+                if attempt > 0: stats.inc("retries")
+                stats.inc("out")
+                try:
+                    body = call_upstream()
+                    if breaker: breaker.record(True, kind)
+                    last_good["body"] = body
+                    stats.inc("ok"); stats.latency((time.time() - t0) * 1000)
+                    return self.reply(200, {"from": NAME, "upstream": body})
+                except Exception as e:
+                    stats.inc("timeouts" if "timed out" in str(e) else "errors")
+                    if breaker: breaker.record(False, kind)
+            stats.latency((time.time() - t0) * 1000)
+            if FALLBACK and last_good["body"] is not None:   # degrade instead of fail
+                stats.inc("fallback")
+                return self.reply(200, {"from": NAME, "upstream": last_good["body"], "degraded": True})
+            stats.inc("failed")
+            self.reply(502, {"from": NAME, "error": "upstream failed"})
+
+    def fmt(s):
+        amp = s.get("out", 0) / s["in"] if s.get("in") else 0
+        line = (f"{NAME:7s}  rps_in={s.get('in', 0):6.1f}  calls_out={s.get('out', 0):6.1f}/s  "
+                f"(x{amp:.1f})  retries={s.get('retries', 0):5.1f}/s  ok={s.get('ok', 0):5.1f}/s  "
+                f"failed={s.get('failed', 0):5.1f}/s  timeouts={s.get('timeouts', 0):5.1f}/s  "
+                f"errors={s.get('errors', 0):5.1f}/s  p50={s['p50_ms']}ms")
+        if FALLBACK: line += f"  fallback={s.get('fallback', 0):5.1f}/s"
+        if budget: line += f"  budget_denied={s.get('budget_denied', 0):4.1f}/s"
+        if breaker: line += f"  short_circuit={s.get('short_circuit', 0):5.1f}/s  breaker={breaker.state}"
+        return line
+
+    reporter(stats, fmt)
+    print(f"{NAME} -> {UPSTREAM} timeout={TIMEOUT_MS}ms retries={RETRIES} backoff={BACKOFF_MS}ms "
+          f"retry_budget={RETRY_BUDGET or 'unlimited'} breaker={'on' if breaker else 'off'} "
+          f"fallback={'on' if FALLBACK else 'off'}", flush=True)
+    Server(("", 8080), H).serve_forever()
+  pricing.py: |
+    # pricing: the tariff engine. A fixed pool of WORKERS engine slots, WORK_MS per quote.
+    # Requests beyond the pool wait in a queue (up to MAX_QUEUE, then 503).
+    # It cannot tell that a caller has hung up, so queued work is done even for callers who left.
+    import os, random, threading, time
+    from urllib.parse import urlparse, parse_qs
+    from common import Stats, reporter, Server, Base
+
+    WORKERS   = int(os.environ.get("WORKERS", "2"))
+    WORK_MS   = int(os.environ.get("WORK_MS", "50"))
+    MAX_QUEUE = int(os.environ.get("MAX_QUEUE", "1000"))
+    fault = {"slow_ms": int(os.environ.get("FAULT_SLOW_MS", "0")),
+             "error_rate": float(os.environ.get("FAULT_ERROR_RATE", "0"))}
+
+    slots = threading.Semaphore(WORKERS)
+    lock = threading.Lock()
+    state = {"queued": 0, "busy": 0}
+    stats = Stats()
+
+    class H(Base):
+        def do_GET(self):
+            u = urlparse(self.path)
+            if u.path == "/healthz":
+                return self.reply(200, {"ok": True})
+            if u.path == "/stats":
+                return self.reply(200, dict(stats.last, **state, fault=fault))
+            if u.path == "/fault":                      # fault injection knob
+                q = parse_qs(u.query)
+                if "slow_ms" in q: fault["slow_ms"] = int(q["slow_ms"][0])
+                if "error_rate" in q: fault["error_rate"] = float(q["error_rate"][0])
+                print(f"*** FAULT set: slow_ms={fault['slow_ms']} error_rate={fault['error_rate']}", flush=True)
+                return self.reply(200, fault)
+            stats.inc("in")
+            with lock:
+                if state["queued"] >= MAX_QUEUE:
+                    stats.inc("rejected")
+                    return self.reply(503, {"error": "queue full"})
+                state["queued"] += 1
+            t0 = time.time()
+            slots.acquire()
+            with lock:
+                state["queued"] -= 1; state["busy"] += 1
+            stats.latency((time.time() - t0) * 1000)    # time spent waiting for a slot
+            try:
+                work = WORK_MS + fault["slow_ms"]
+                time.sleep(work / 1000)                          # the tariff calculation
+                stats.inc("busy_ms", work)
+                if random.random() < fault["error_rate"]:
+                    stats.inc("errors")
+                    return self.reply(500, {"error": "tariff engine error"})
+                stats.inc("done")
+                self.reply(200, {"tariff": "TOU-B", "kwh_rate": 0.1432})
+            finally:
+                with lock: state["busy"] -= 1
+                slots.release()
+
+    reporter(stats, lambda s: (
+        f"pricing  rps_in={s.get('in', 0):6.1f}  done={s.get('done', 0):5.1f}/s  "
+        f"rejected={s.get('rejected', 0):5.1f}/s  queue={state['queued']:4d}/{MAX_QUEUE}  "
+        f"util={s.get('busy_ms', 0) / (10 * WORKERS):3.0f}%  wait_p50={s['p50_ms']}ms  wait_p99={s['p99_ms']}ms"
+        + (f"  FAULT slow_ms={fault['slow_ms']}" if fault["slow_ms"] else "")
+        + (f"  FAULT error_rate={fault['error_rate']}" if fault["error_rate"] else "")))
+    print(f"pricing listening :8080 workers={WORKERS} work_ms={WORK_MS} max_queue={MAX_QUEUE} "
+          f"(capacity ~{WORKERS * 1000 // WORK_MS} quotes/s)", flush=True)
+    Server(("", 8080), H).serve_forever()
+  loadgen.py: |
+    # loadgen: the bill-run scheduler. Open loop: it sends RPS requests per second no matter
+    # how slow the answers are (real users and batch jobs don't wait politely).
+    import json, os, threading, time, urllib.request
+    from common import Stats, reporter
+
+    TARGET  = os.environ.get("TARGET", "http://edge:8080/invoice")
+    RPS     = float(os.environ.get("RPS", "5"))
+    TIMEOUT = float(os.environ.get("TIMEOUT_MS", "15000")) / 1000
+    stats = Stats()
+
+    def one():
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(TARGET, timeout=TIMEOUT) as r:
+                body = json.loads(r.read())
+            stats.inc("degraded" if '"degraded": true' in json.dumps(body) else "ok")
+        except Exception:
+            stats.inc("fail")
+        stats.latency((time.time() - t0) * 1000)
+
+    def fmt(s):
+        done = s.get("ok", 0) + s.get("degraded", 0) + s.get("fail", 0)
+        good = 100 * (s.get("ok", 0) + s.get("degraded", 0)) / done if done else 0
+        return (f"loadgen  sent={s.get('sent', 0):4.1f}/s  ok={s.get('ok', 0):4.1f}/s  "
+                f"degraded={s.get('degraded', 0):4.1f}/s  fail={s.get('fail', 0):4.1f}/s  "
+                f"success={good:5.1f}%  p50={s['p50_ms']}ms  p99={s['p99_ms']}ms")
+
+    reporter(stats, fmt)
+    print(f"loadgen -> {TARGET} at {RPS} req/s (client timeout {TIMEOUT}s)", flush=True)
+    nxt = time.time()
+    while True:
+        threading.Thread(target=one, daemon=True).start()
+        stats.inc("sent")
+        nxt += 1 / RPS
+        time.sleep(max(0, nxt - time.time()))
+---
+# edge: public API gateway. Retries 3x immediately on any error or timeout.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: edge
+  namespace: lab-10
+  labels: {app: edge, exercise: x01}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: edge}
+  template:
+    metadata:
+      labels: {app: edge, exercise: x01}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: edge
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/tier.py"]
+          env:
+            - name: NAME
+              value: "edge"
+            - name: UPSTREAM
+              value: "http://orders:8080/quote"
+            - name: TIMEOUT_MS
+              value: "3000"
+            - name: RETRIES
+              value: "3"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x01-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: edge
+  namespace: lab-10
+spec:
+  selector: {app: edge}
+  ports:
+    - {port: 8080, targetPort: http}
+---
+# orders: builds the invoice line, needs a price. ALSO retries 3x immediately.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: lab-10
+  labels: {app: orders, exercise: x01}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: orders}
+  template:
+    metadata:
+      labels: {app: orders, exercise: x01}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: orders
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/tier.py"]
+          env:
+            - name: NAME
+              value: "orders"
+            - name: UPSTREAM
+              value: "http://pricing:8080/price"
+            - name: TIMEOUT_MS
+              value: "3000"
+            - name: RETRIES
+              value: "3"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 192Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x01-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+  namespace: lab-10
+spec:
+  selector: {app: orders}
+  ports:
+    - {port: 8080, targetPort: http}
+---
+# pricing: tariff engine. 2 workers x 50ms per quote = ~40 quotes/s. Queue of 1000.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pricing
+  namespace: lab-10
+  labels: {app: pricing, exercise: x01}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: pricing}
+  template:
+    metadata:
+      labels: {app: pricing, exercise: x01}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: pricing
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/pricing.py"]
+          env:
+            - name: WORKERS
+              value: "2"
+            - name: WORK_MS
+              value: "50"
+            - name: MAX_QUEUE
+              value: "1000"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 256Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x01-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pricing
+  namespace: lab-10
+spec:
+  selector: {app: pricing}
+  ports:
+    - {port: 8080, targetPort: http}
+---
+# loadgen: the month-end bill run, a steady 5 invoices/s. Open loop.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+  namespace: lab-10
+  labels: {app: loadgen, exercise: x01}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: loadgen}
+  template:
+    metadata:
+      labels: {app: loadgen, exercise: x01}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: loadgen
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/loadgen.py"]
+          env:
+            - name: TARGET
+              value: "http://edge:8080/invoice"
+            - name: RPS
+              value: "5"
+            - name: TIMEOUT_MS
+              value: "15000"
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+          volumeMounts:
+            - {name: code, mountPath: /app}
+      volumes:
+        - name: code
+          configMap: {name: x01-code}

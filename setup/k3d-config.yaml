@@ -1,0 +1,35 @@
+# k3d cluster for "Kubernetes: The Hard Parts, Learned the Easy Way"
+#   k3d cluster create --config setup/k3d-config.yaml
+#
+# 1 server (control plane) + 2 agents (workers).
+#   agent-0: tier=general   (where most workloads land)
+#   agent-1: tier=batch, tainted dedicated=batch:NoSchedule  (Lab 01b)
+# The server is tainted like a real control plane so workloads don't land there.
+# k3s bundles metrics-server, so `kubectl top` and HPA (Lab 09) work out of the box.
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata:
+  name: hardparts
+servers: 1
+agents: 2
+image: rancher/k3s:v1.34.1-k3s1
+options:
+  k3d:
+    wait: true
+    timeout: "180s"
+  k3s:
+    extraArgs:
+      - arg: --disable=traefik
+        nodeFilters: ["server:*"]
+      - arg: --node-taint=node-role.kubernetes.io/control-plane:NoSchedule
+        nodeFilters: ["server:*"]
+      - arg: --node-taint=dedicated=batch:NoSchedule
+        nodeFilters: ["agent:1"]
+    nodeLabels:
+      - label: tier=general
+        nodeFilters: ["agent:0"]
+      - label: tier=batch
+        nodeFilters: ["agent:1"]
+  kubeconfig:
+    updateDefaultKubeconfig: true
+    switchCurrentContext: true

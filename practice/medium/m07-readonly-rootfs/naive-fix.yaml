@@ -1,0 +1,42 @@
+# The tempting "fix": turn readOnlyRootFilesystem back off. Try it and read the new error.
+# (Don't ship this. It gives back the hardening AND still doesn't work.)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-renderer
+  namespace: practice-m07
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-renderer
+  template:
+    metadata:
+      labels:
+        app: invoice-renderer
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: renderer
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/render.py"]
+          securityContext:
+            readOnlyRootFilesystem: false     # <- "fixed"?
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: invoice-renderer

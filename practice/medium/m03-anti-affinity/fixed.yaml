@@ -1,0 +1,43 @@
+# FIX M03: express "spread out" as a PREFERENCE, not a requirement.
+# topologySpreadConstraints with ScheduleAnyway spreads across nodes when it can,
+# and still schedules when it can't (one-node dev cluster, a node down for maintenance).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-gateway
+  namespace: practice-m03
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: meter-gateway
+  template:
+    metadata:
+      labels:
+        app: meter-gateway
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway     # <- soft: spread if possible, never block
+          labelSelector:
+            matchLabels:
+              app: meter-gateway
+      # Equivalent alternative: podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution
+      containers:
+        - name: gateway
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi

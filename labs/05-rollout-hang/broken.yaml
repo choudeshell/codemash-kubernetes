@@ -1,0 +1,53 @@
+# LAB 05: v2 adds the DB password. The developer used the env var name as the Secret key.
+# The Secret's key is "db-password". The manifest asks for "DB_PASSWORD".
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: workshop
+spec:
+  replicas: 3
+  progressDeadlineSeconds: 90
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          env:
+            - name: PODINFO_UI_MESSAGE
+              value: "checkout v2"
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: checkout-db
+                  key: db-host
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: checkout-db
+                  key: DB_PASSWORD      # <- no such key
+          ports:
+            - name: http
+              containerPort: 9898
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi

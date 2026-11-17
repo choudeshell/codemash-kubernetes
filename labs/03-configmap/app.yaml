@@ -1,0 +1,57 @@
+# The pricing API reads the same ConfigMap THREE different ways.
+# That's not a best practice; it's a lab. Each way behaves differently on change.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pricing-config
+  namespace: workshop
+data:
+  TARIFF_VERSION: "2025-Q4"
+  settings.yaml: |
+    tariff: 2025-Q4
+    currency: USD
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pricing-api
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pricing-api
+  template:
+    metadata:
+      labels:
+        app: pricing-api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          env:
+            # 1) environment variable: copied into the process ONCE, at container start
+            - name: TARIFF_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: pricing-config
+                  key: TARIFF_VERSION
+            - name: PODINFO_UI_MESSAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: pricing-config
+                  key: TARIFF_VERSION
+          volumeMounts:
+            # 2) whole-ConfigMap volume: kubelet refreshes the files (eventually)
+            - name: config
+              mountPath: /etc/pricing
+            # 3) subPath mount of a single key: a bind mount of one file, NEVER refreshed
+            - name: config
+              mountPath: /app/settings.yaml
+              subPath: settings.yaml
+      volumes:
+        - name: config
+          configMap:
+            name: pricing-config

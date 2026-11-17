@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: usage-report-data
+  namespace: workshop
+spec:
+  storageClassName: fast-ssd
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-report
+  namespace: workshop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: usage-report
+  template:
+    metadata:
+      labels:
+        app: usage-report
+    spec:
+      containers:
+        - name: report
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: usage-report-data

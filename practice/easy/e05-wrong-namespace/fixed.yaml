@@ -1,0 +1,37 @@
+# FIX E05: pin the namespace in the manifest so it lands in the same place
+# no matter who applies it or what their context says.
+# (Then delete the stray copy: kubectl delete deployment invoice-export -n practice-e05-other)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e05
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-export
+  namespace: practice-e05
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-export
+  template:
+    metadata:
+      labels:
+        app: invoice-export
+    spec:
+      containers:
+        - name: export
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          env:
+            - name: PODINFO_UI_MESSAGE
+              value: "invoice-export"
+          ports:
+            - containerPort: 9898
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi

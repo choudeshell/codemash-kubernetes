@@ -1,0 +1,48 @@
+# FIX (lab 08): keep a CPU REQUEST (that's your guaranteed share and what the scheduler uses),
+# drop the CPU LIMIT (so idle node CPU can be used instead of throttled),
+# and give liveness a timeout that tolerates a busy process.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-forecast
+  namespace: lab-08
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: usage-forecast
+  template:
+    metadata:
+      labels:
+        app: usage-forecast
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: forecast
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/forecast.py"]
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5          # tolerate a busy process
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m                # sized from `kubectl top` under real load (~260m)
+              memory: 32Mi
+            limits:
+              memory: 128Mi            # memory limit stays; CPU limit removed
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: usage-forecast

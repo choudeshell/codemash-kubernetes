@@ -1,0 +1,282 @@
+# X07: poison message. Namespace practice-x07:
+#   meter-headend --10 reads/s--> queue (tiny in-memory work queue, visibility timeout)
+#                                   <-- claim / ack -- meter-ingest x3 (prices each read, ~100ms)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-x07
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: x07-code
+  namespace: practice-x07
+data:
+  queue.py: |
+    # A tiny SQS-style work queue. HTTP API:
+    #   POST /publish            body = message JSON          -> {"id": "..."}
+    #   POST /claim                                           -> 200 {id, body, deliveries} | 204 empty
+    #        the message becomes invisible for VISIBILITY_S; if not acked by then it is redelivered
+    #   POST /ack?id=ID          done, delete it
+    #   POST /nack?id=ID         failed, make it visible again (after NACK_DELAY_S)
+    #   POST /deadletter?id=ID&reason=...   move it to the dead-letter queue
+    #   GET  /stats   GET /dlq   GET /peek?id=ID
+    import json, os, threading, time
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+    from urllib.parse import urlparse, parse_qs
+
+    VISIBILITY_S = float(os.environ.get("VISIBILITY_S", "10"))
+    NACK_DELAY_S = float(os.environ.get("NACK_DELAY_S", "1"))
+    lock = threading.Lock()
+    msgs, dlq = {}, []          # id -> {id, body, deliveries, visible_at, published_at}
+    seq = [0]; win = {}
+
+    def inc(k, n=1): win[k] = win.get(k, 0) + n
+
+    def claim():
+        now = time.time()
+        with lock:
+            ready = [m for m in msgs.values() if m["visible_at"] <= now]
+            if not ready: return None
+            m = min(ready, key=lambda m: m["published_at"])        # oldest first (FIFO-ish)
+            if m["deliveries"] > 0:
+                inc("redelivered")
+                why = "nacked by consumer" if m.get("nacked") else "visibility timeout expired, never acked"
+                print(f"  redeliver id={m['id']} deliveries={m['deliveries'] + 1} ({why})", flush=True)
+            m["deliveries"] += 1; m["visible_at"] = now + VISIBILITY_S; m["nacked"] = False; inc("claimed")
+            return {"id": m["id"], "body": m["body"], "deliveries": m["deliveries"]}
+
+    def stats():
+        now = time.time()
+        with lock:
+            ready = sum(1 for m in msgs.values() if m["visible_at"] <= now)
+            oldest = min((m["published_at"] for m in msgs.values()), default=now)
+            top = max(msgs.values(), key=lambda m: m["deliveries"], default=None)
+            return {"depth": len(msgs), "ready": ready, "inflight": len(msgs) - ready, "dlq": len(dlq),
+                    "oldest_age_s": round(now - oldest), "max_deliveries_seen": top["deliveries"] if top else 0,
+                    "max_deliveries_id": top["id"] if top else None}
+
+    def reporter():
+        while True:
+            time.sleep(5)
+            with lock: w = dict(win); win.clear()
+            s = stats(); r = lambda k: w.get(k, 0) / 5
+            print(f"queue depth={s['depth']:<5} ready={s['ready']:<5} inflight={s['inflight']:<2} oldest={s['oldest_age_s']:>4}s"
+                  f" | in={r('published'):4.1f}/s acked={r('acked'):4.1f}/s redelivered={w.get('redelivered', 0)} dlq={s['dlq']}"
+                  f" | most-delivered id={s['max_deliveries_id']} x{s['max_deliveries_seen']}", flush=True)
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def reply(self, code, obj=None):
+            body = json.dumps(obj).encode() if obj is not None else b""
+            self.send_response(code); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def do_GET(self):
+            u = urlparse(self.path); q = parse_qs(u.query)
+            if u.path == "/healthz": return self.reply(200, {"ok": True})
+            if u.path == "/stats": return self.reply(200, stats())
+            if u.path == "/dlq":
+                with lock: return self.reply(200, dlq)
+            if u.path == "/peek":
+                with lock: return self.reply(200, msgs.get(q.get("id", [""])[0]))
+            self.reply(404, {})
+        def do_POST(self):
+            u = urlparse(self.path); q = parse_qs(u.query); mid = q.get("id", [""])[0]
+            n = int(self.headers.get("Content-Length") or 0); raw = self.rfile.read(n) if n else b""
+            if u.path == "/publish":
+                with lock:
+                    seq[0] += 1; mid = f"{seq[0]:06d}"
+                    msgs[mid] = {"id": mid, "body": json.loads(raw), "deliveries": 0,
+                                 "visible_at": 0, "published_at": time.time()}
+                    inc("published")
+                return self.reply(200, {"id": mid})
+            if u.path == "/claim":
+                m = claim(); return self.reply(200, m) if m else self.reply(204)
+            with lock:
+                m = msgs.get(mid)
+                if not m: return self.reply(404, {"error": "unknown id " + mid})
+                if u.path == "/ack":
+                    del msgs[mid]; inc("acked")
+                elif u.path == "/nack":
+                    m["visible_at"] = time.time() + NACK_DELAY_S; m["nacked"] = True; inc("nacked")
+                elif u.path == "/deadletter":
+                    del msgs[mid]
+                    dlq.append({"id": mid, "body": m["body"], "deliveries": m["deliveries"],
+                                "reason": q.get("reason", [""])[0]})
+                    print(f"  dead-lettered id={mid} after {m['deliveries']} deliveries: {q.get('reason', [''])[0]}", flush=True)
+            self.reply(200, {"ok": True})
+
+    class S(ThreadingHTTPServer): daemon_threads = True
+    threading.Thread(target=reporter, daemon=True).start()
+    print(f"queue: visibility={VISIBILITY_S}s, in-memory (a restart loses every message!)", flush=True)
+    S(("0.0.0.0", 8080), H).serve_forever()
+
+  meter_ingest.py: |
+    # meter-ingest: claims one meter read at a time, prices it against the tariff, acks it.
+    import json, os, socket, sys, time, urllib.request
+    Q = os.environ.get("QUEUE", "http://queue:8080")
+    WORK_MS = int(os.environ.get("WORK_MS", "100"))
+    CATCH_ERRORS = os.environ.get("CATCH_ERRORS", "off") == "on"   # off = an exception kills the process
+    MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "0"))        # 0 = retry forever
+    TARIFF = {"residential": 0.142, "commercial": 0.118}
+    ME = socket.gethostname()
+
+    def call(path, body=None):
+        req = urllib.request.Request(Q + path, data=json.dumps(body).encode() if body is not None else b"", method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.loads(r.read()) if r.status == 200 and r.length != 0 else None
+
+    def price(read):
+        kwh = float(read["kwh"])                           # the meter's register delta, in kWh
+        rate = TARIFF[read.get("class", "residential")]
+        time.sleep(WORK_MS / 1000)                         # write invoice line, update usage history...
+        return round(kwh * rate, 4)
+
+    print(f"meter-ingest {ME}: catch_errors={'on' if CATCH_ERRORS else 'off'} max_attempts={MAX_ATTEMPTS or 'unlimited'}", flush=True)
+    done, failed, t_last = 0, 0, time.time()
+    while True:
+        if time.time() - t_last >= 5:
+            print(f"meter-ingest processed={done / (time.time() - t_last):4.1f}/s failed={failed}", flush=True)
+            done, failed, t_last = 0, 0, time.time()
+        try:
+            m = call("/claim")
+        except Exception as e:
+            print(f"queue unreachable: {e}", flush=True); time.sleep(1); continue
+        if m is None:
+            time.sleep(0.2); continue
+        # ---------------------------------------------------------------- the interesting part
+        if MAX_ATTEMPTS and m["deliveries"] > MAX_ATTEMPTS:
+            call(f"/deadletter?id={m['id']}&reason=exceeded+{MAX_ATTEMPTS}+attempts"); continue
+        try:
+            price(m["body"])
+            call(f"/ack?id={m['id']}"); done += 1
+        except Exception as e:
+            failed += 1
+            print(f"ERROR msg={m['id']} delivery={m['deliveries']} body={json.dumps(m['body'])}: {type(e).__name__}: {e}", flush=True)
+            if not CATCH_ERRORS:
+                raise                                       # crash: the message is never acked
+            if MAX_ATTEMPTS and m["deliveries"] >= MAX_ATTEMPTS:
+                call(f"/deadletter?id={m['id']}&reason={type(e).__name__}")
+            else:
+                call(f"/nack?id={m['id']}")                 # let someone retry it (maybe it was transient)
+
+  meter_headend.py: |
+    # meter-headend: the AMI head-end system forwarding interval reads, READS_PER_S per second.
+    import json, os, random, time, urllib.request
+    Q = os.environ.get("QUEUE", "http://queue:8080"); RPS = float(os.environ.get("READS_PER_S", "10"))
+    n, nxt = 0, time.time()
+    while True:
+        nxt += 1 / RPS; time.sleep(max(0, nxt - time.time()))
+        n += 1
+        read = {"meter": f"M-{random.randint(1, 5000):04d}", "class": random.choice(["residential", "commercial"]),
+                "kwh": round(random.uniform(0.2, 3.5), 3), "interval": "15m"}
+        try:
+            urllib.request.urlopen(urllib.request.Request(Q + "/publish", data=json.dumps(read).encode(), method="POST"), timeout=5).read()
+        except Exception as e:
+            print(f"publish failed: {e}", flush=True)
+        if n % 50 == 0: print(f"meter-headend published {n} reads", flush=True)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue
+  namespace: practice-x07
+  labels: {app: queue, exercise: x07}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: queue}
+  template:
+    metadata:
+      labels: {app: queue, exercise: x07}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: queue
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/queue.py"]
+          env:
+            - {name: VISIBILITY_S, value: "10"}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 192Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x07-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: queue
+  namespace: practice-x07
+spec:
+  selector: {app: queue}
+  ports: [{port: 8080, targetPort: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-ingest
+  namespace: practice-x07
+  labels: {app: meter-ingest, exercise: x07}
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: meter-ingest}
+  template:
+    metadata:
+      labels: {app: meter-ingest, exercise: x07}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: meter-ingest
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/meter_ingest.py"]
+          env:
+            - {name: WORK_MS, value: "100"}
+            - {name: CATCH_ERRORS, value: "off"}
+            - {name: MAX_ATTEMPTS, value: "0"}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 150m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x07-code}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-headend
+  namespace: practice-x07
+  labels: {app: meter-headend, exercise: x07}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: meter-headend}
+  template:
+    metadata:
+      labels: {app: meter-headend, exercise: x07}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: meter-headend
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/meter_headend.py"]
+          env:
+            - {name: READS_PER_S, value: "10"}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 150m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x07-code}

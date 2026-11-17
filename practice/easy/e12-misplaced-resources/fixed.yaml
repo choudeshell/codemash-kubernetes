@@ -1,0 +1,42 @@
+# FIX E12: resources: belongs at the same indentation as image:, env:, ports:
+# (a key of the container). Apply WITHOUT --validate=false so kubectl checks it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e12
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: usage-api
+  namespace: practice-e12
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: usage-api
+  template:
+    metadata:
+      labels:
+        app: usage-api
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: api
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          command: ["./podinfo", "--port=9898"]
+          ports:
+            - containerPort: 9898
+          env:
+            - name: PODINFO_UI_MESSAGE
+              value: "usage-api"
+            - name: USAGE_CACHE_MB
+              value: "64"
+          resources:                     # a container key, lined up with env:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi

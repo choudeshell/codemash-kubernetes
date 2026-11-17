@@ -1,0 +1,35 @@
+# X07 fix: same code, two flags on meter-ingest. The queue is NOT restarted (it is in-memory:
+# restarting it would "fix" the problem by deleting ~1,500 meter reads, including the evidence).
+#   CATCH_ERRORS=on  -> an exception is caught per message: nack it, log it, keep consuming
+#   MAX_ATTEMPTS=3   -> a message that has failed 3 deliveries is moved to the dead-letter queue (DLQ)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-ingest
+  namespace: practice-x07
+  labels: {app: meter-ingest, exercise: x07}
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: meter-ingest}
+  template:
+    metadata:
+      labels: {app: meter-ingest, exercise: x07}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: meter-ingest
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/meter_ingest.py"]
+          env:
+            - {name: WORK_MS, value: "100"}
+            - {name: CATCH_ERRORS, value: "on"}     # FIX: one bad message must never kill the consumer
+            - {name: MAX_ATTEMPTS, value: "3"}     # FIX: after 3 failed deliveries, dead-letter it
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 150m, memory: 64Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: x07-code}

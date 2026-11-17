@@ -1,0 +1,41 @@
+# E08: the invoice PDF signer mounts its signing certificate from a Secret.
+# The Secret was never created here, so the kubelet can't build the volume
+# and the container is never started.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-e08
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-signer
+  namespace: practice-e08
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-signer
+  template:
+    metadata:
+      labels:
+        app: invoice-signer
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: signer
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "ls -l /etc/signing && echo signer ready && sleep 3600"]
+          volumeMounts:
+            - name: signing-cert
+              mountPath: /etc/signing
+              readOnly: true
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+      volumes:
+        - name: signing-cert
+          secret:
+            secretName: invoice-signing-cert    # <- does not exist in practice-e08

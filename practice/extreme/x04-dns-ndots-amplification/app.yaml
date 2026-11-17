@@ -1,0 +1,321 @@
+# X04: DNS ndots query amplification.
+#
+#   meter-gateway  --(DNS, every reading)-->  dns-tap (10.43.0.153)  --forward-->  kube-dns (10.43.0.10)
+#        |                                       \--answers api.weather.example itself (offline-safe)
+#        \--(HTTP)--> weather-api (podinfo)
+#
+# dns-tap is a ~150-line stdlib DNS forwarder that logs every query it sees.
+# It stands in for your cluster DNS: same upstream, a small CPU limit, and a query log
+# you can read without touching kube-system.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: practice-x04
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dns-tap-code
+  namespace: practice-x04
+data:
+  tap.py: |
+    import os, socket, select, struct, time, collections
+
+    UPSTREAM = (os.environ.get("UPSTREAM", "10.43.0.10"), 53)
+    # name=target: answer A queries for `name` with the IP of in-cluster `target`.
+    # Plays the part of "the internet" so the exercise works offline.
+    LOCAL = dict(kv.split("=", 1) for kv in os.environ.get("LOCAL_RECORDS", "").split(",") if kv)
+    QUERY_LOG_MAX_QPS = float(os.environ.get("QUERY_LOG_MAX_QPS", "20"))
+    INTERVAL = float(os.environ.get("SUMMARY_SECONDS", "5"))
+    TYPES = {1: "A", 28: "AAAA", 33: "SRV", 12: "PTR", 5: "CNAME", 16: "TXT"}
+    RCODES = {0: "NOERROR", 2: "SERVFAIL", 3: "NXDOMAIN", 5: "REFUSED"}
+
+    def udp_rcvbuf_errors():
+        # /proc/net/snmp is per network namespace: these are drops on THIS pod's sockets.
+        lines = [l.split() for l in open("/proc/net/snmp") if l.startswith("Udp:")]
+        return int(dict(zip(lines[0][1:], lines[1][1:]))["RcvbufErrors"])
+
+    def parse_question(pkt):
+        i, labels = 12, []
+        while pkt[i]:
+            n = pkt[i]; labels.append(pkt[i + 1:i + 1 + n].decode("ascii", "replace")); i += 1 + n
+        qtype, = struct.unpack("!H", pkt[i + 1:i + 3])
+        return ".".join(labels).lower(), qtype, i + 5
+
+    local_ips, local_refreshed = {}, 0.0
+    def refresh_local():
+        global local_refreshed
+        for name, target in LOCAL.items():
+            try:
+                local_ips[name] = socket.gethostbyname(target)
+            except OSError as e:
+                print(f"[dns-tap] cannot resolve {target}: {e}", flush=True)
+        local_refreshed = time.monotonic()
+
+    def local_answer(pkt, qname, qtype, qend):
+        flags = 0x8480 | (pkt[2] << 8 & 0x0100)      # QR AA RA, copy RD
+        ip = local_ips.get(qname)
+        if qtype == 1 and ip:
+            ans = struct.pack("!HHHIH", 0xC00C, 1, 1, 30, 4) + socket.inet_aton(ip)
+            return pkt[:2] + struct.pack("!HHHHH", flags, 1, 1, 0, 0) + pkt[12:qend] + ans, 0
+        return pkt[:2] + struct.pack("!HHHHH", flags, 1, 0, 0, 0) + pkt[12:qend], 0   # NOERROR, no data
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); srv.bind(("0.0.0.0", 53)); srv.setblocking(False)
+    up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); up.setblocking(False)
+    refresh_local()
+    print(f"[dns-tap] listening :53/udp, upstream {UPSTREAM[0]}, local records {local_ips}", flush=True)
+
+    pending, inflight, next_id = {}, {}, 0
+    win = collections.Counter(); names = collections.Counter(); lat = []
+    drops0 = udp_rcvbuf_errors(); last = time.monotonic(); log_queries = True
+
+    def finish(rec, rcode):
+        addr, qname, qtype, t0 = rec
+        ms = (time.monotonic() - t0) * 1000
+        r = RCODES.get(rcode, str(rcode)); t = TYPES.get(qtype, str(qtype))
+        win["answered"] += 1; win[r] += 1; names[(t, qname, r)] += 1; lat.append(ms)
+        if log_queries:
+            print(f"  {t:<4} {qname:<52} {r:<8} {ms:6.1f}ms  from {addr[0]}", flush=True)
+
+    while True:
+        ready, _, _ = select.select([srv, up], [], [], 0.5)
+        if srv in ready:
+            while True:
+                try: pkt, addr = srv.recvfrom(4096)
+                except BlockingIOError: break
+                if len(pkt) < 17: continue
+                qname, qtype, qend = parse_question(pkt)
+                win["in"] += 1; win[TYPES.get(qtype, "other")] += 1
+                key = (addr, pkt[:2], qname, qtype)
+                if key in inflight: win["retries"] += 1   # client gave up waiting and re-sent
+                if qname in LOCAL:
+                    resp, rcode = local_answer(pkt, qname, qtype, qend)
+                    srv.sendto(resp, addr); finish((addr, qname, qtype, time.monotonic()), rcode)
+                    continue
+                next_id = (next_id + 1) & 0xFFFF
+                pending[next_id] = (addr, pkt[:2], qname, qtype, time.monotonic()); inflight[key] = next_id
+                up.sendto(struct.pack("!H", next_id) + pkt[2:], UPSTREAM)
+        if up in ready:
+            while True:
+                try: resp, _ = up.recvfrom(4096)
+                except BlockingIOError: break
+                rec = pending.pop(struct.unpack("!H", resp[:2])[0], None)
+                if not rec: continue
+                addr, cid, qname, qtype, t0 = rec
+                inflight.pop((addr, cid, qname, qtype), None)
+                srv.sendto(cid + resp[2:], addr); finish((addr, qname, qtype, t0), resp[3] & 0x0F)
+        now = time.monotonic()
+        if now - last >= INTERVAL:
+            dt = now - last; last = now
+            for k, rec in list(pending.items()):           # upstream never answered
+                if now - rec[4] > 5:
+                    pending.pop(k); inflight.pop((rec[0], rec[1], rec[2], rec[3]), None); win["upstream_timeout"] += 1
+            drops = udp_rcvbuf_errors(); dropped = drops - drops0; drops0 = drops
+            qps = win["in"] / dt; lat.sort()
+            p50 = lat[len(lat) // 2] if lat else 0; p99 = lat[int(len(lat) * 0.99)] if lat else 0
+            ans = max(win["answered"], 1)
+            print(f"[dns-tap] {dt:.0f}s: {qps:6.1f} q/s in (A {win['A']/dt:.1f}, AAAA {win['AAAA']/dt:.1f})"
+                  f" | NXDOMAIN {100*win['NXDOMAIN']//ans}% NOERROR {100*win['NOERROR']//ans}%"
+                  f" | dropped {dropped} client-retries {win['retries']} | p50 {p50:.1f}ms p99 {p99:.1f}ms", flush=True)
+            if not log_queries:
+                for (t, qn, r), c in names.most_common(8):
+                    print(f"    {c/dt:6.1f}/s  {t:<4} {qn:<52} {r}", flush=True)
+            was = log_queries; log_queries = qps <= QUERY_LOG_MAX_QPS
+            if was and not log_queries:
+                print(f"[dns-tap] > {QUERY_LOG_MAX_QPS:.0f} q/s: per-query log off, showing top names per window", flush=True)
+            win.clear(); names.clear(); lat = []
+            if now - local_refreshed > 30: refresh_local()
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: meter-gateway-code
+  namespace: practice-x04
+data:
+  gateway.py: |
+    import os, socket, time, threading, random, http.client
+
+    HOST = os.environ.get("WEATHER_HOST", "api.weather.example")
+    PORT = int(os.environ.get("WEATHER_PORT", "9898"))
+    RATE = float(os.environ.get("READINGS_PER_SEC", "1"))
+    WORKERS = int(os.environ.get("WORKERS", "256"))
+    CACHE_SECONDS = float(os.environ.get("DNS_CACHE_SECONDS", "0"))   # 0 = resolve on every reading
+
+    lock = threading.Lock()
+    stats = {"ok": 0, "dns_fail": 0, "http_fail": 0, "lookups": 0, "stalls": 0, "warned": 0}
+    lookup_ms = []
+    cache = {"ip": None, "until": 0.0}
+
+    def resolve():
+        if CACHE_SECONDS and time.monotonic() < cache["until"]:
+            return cache["ip"]
+        t0 = time.monotonic()
+        try:
+            ip = socket.getaddrinfo(HOST, PORT, type=socket.SOCK_STREAM)[0][4][0]
+        finally:
+            ms = (time.monotonic() - t0) * 1000
+            with lock:
+                stats["lookups"] += 1; lookup_ms.append(ms)
+                if ms > 1000: stats["stalls"] += 1
+        cache.update(ip=ip, until=time.monotonic() + CACHE_SECONDS)
+        return ip
+
+    def worker():
+        period = WORKERS / RATE
+        nxt = time.monotonic() + random.random() * period
+        while True:
+            time.sleep(max(0, nxt - time.monotonic()))
+            nxt = max(nxt + period, time.monotonic() - period)
+            t0 = time.monotonic()
+            try:
+                ip = resolve()
+            except socket.gaierror as e:
+                with lock:
+                    stats["dns_fail"] += 1; warn = stats["warned"] < 3; stats["warned"] += 1
+                if warn:
+                    print(f"WARN weather normalization failed for meter reading: {HOST}: {e}"
+                          f" (after {(time.monotonic()-t0)*1000:.0f}ms)\n", end="", flush=True)
+                continue
+            try:
+                c = http.client.HTTPConnection(ip, PORT, timeout=3)
+                c.request("GET", "/", headers={"Host": HOST}); c.getresponse().read(); c.close()
+                with lock: stats["ok"] += 1
+            except OSError:
+                with lock: stats["http_fail"] += 1
+
+    print(f"meter-gateway: {RATE:g} readings/s, {WORKERS} workers, weather host '{HOST}',"
+          f" dns cache {CACHE_SECONDS:g}s", flush=True)
+    print("resolv.conf: " + " | ".join(l.strip() for l in open("/etc/resolv.conf") if l.strip() and not l.startswith("#")), flush=True)
+    while True:                                   # don't start the bill run before DNS answers
+        try: socket.getaddrinfo(HOST, PORT); break
+        except socket.gaierror: print("waiting for DNS...", flush=True); time.sleep(2)
+    for _ in range(WORKERS):
+        threading.Thread(target=worker, daemon=True).start()
+    while True:
+        time.sleep(5)
+        with lock:
+            s = dict(stats); ms = sorted(lookup_ms); lookup_ms.clear()
+            for k in stats: stats[k] = 0
+        p50 = ms[len(ms) // 2] if ms else 0; p99 = ms[int(len(ms) * 0.99)] if ms else 0; mx = ms[-1] if ms else 0
+        print(f"[meter-gateway] 5s: readings ok {s['ok']/5:.1f}/s dns-fail {s['dns_fail']/5:.1f}/s"
+              f" | dns lookups {s['lookups']/5:.1f}/s p50 {p50:.0f}ms p99 {p99:.0f}ms max {mx:.0f}ms"
+              f" stalls>1s {s['stalls']}", flush=True)
+---
+# Stand-in for the third-party weather normalization API.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: weather-api
+  namespace: practice-x04
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: weather-api}
+  template:
+    metadata:
+      labels: {app: weather-api}
+    spec:
+      containers:
+        - name: podinfo
+          image: ghcr.io/stefanprodan/podinfo:6.7.1
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 9898}]
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: weather-api
+  namespace: practice-x04
+spec:
+  selector: {app: weather-api}
+  ports: [{port: 9898, targetPort: 9898}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dns-tap
+  namespace: practice-x04
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: dns-tap}
+  template:
+    metadata:
+      labels: {app: dns-tap}
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: tap
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/tap.py"]
+          env:
+            - name: UPSTREAM
+              value: "10.43.0.10"
+            - name: LOCAL_RECORDS
+              # the trailing dot matters here too. See "Why it happens".
+              value: "api.weather.example=weather-api.practice-x04.svc.cluster.local."
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 20m, memory: 64Mi}      # deliberately tiny: a laptop-sized "cluster DNS"
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: dns-tap-code}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dns-tap
+  namespace: practice-x04
+spec:
+  selector: {app: dns-tap}
+  clusterIP: 10.43.0.153          # fixed, so the gateway's dnsConfig can point at it
+  ports:
+    - {name: dns, port: 53, targetPort: 53, protocol: UDP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meter-gateway
+  namespace: practice-x04
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: meter-gateway}
+  template:
+    metadata:
+      labels: {app: meter-gateway}
+    spec:
+      terminationGracePeriodSeconds: 2      # python as PID 1 ignores SIGTERM; don't let old pods linger
+      # Same resolver settings every pod in the cluster gets, except the nameserver is dns-tap.
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.43.0.153"]
+        searches: [practice-x04.svc.cluster.local, svc.cluster.local, cluster.local]
+        options:
+          - {name: ndots, value: "5"}
+      containers:
+        - name: gateway
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/app/gateway.py"]
+          env:
+            - name: WEATHER_HOST
+              value: "api.weather.example"
+            - name: READINGS_PER_SEC
+              value: "1"                  # a quiet night. Month-end is a different story.
+            - name: WORKERS
+              value: "256"
+            - name: DNS_CACHE_SECONDS
+              value: "0"
+          resources:
+            requests: {cpu: 100m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+        - name: code
+          configMap: {name: meter-gateway-code}
