@@ -72,7 +72,7 @@ The two probes broke in different ways, and the difference matters:
 | Probe | Command | Event | Effect |
 |---|---|---|---|
 | readiness | `["curl", …]` | `Readiness probe **errored** and resulted in unknown state` | The runtime couldn't start `curl` at all. The result is "unknown," so the pod never becomes Ready |
-| liveness | `["sh", "-c", "curl … \|\| exit 1"]` | `Liveness probe **failed**: sh: curl: not found` | `sh` started fine, then exited non-zero (127). That's a real failure, so after 3 the kubelet kills the container |
+| liveness | `["sh", "-c", "curl … \|\| exit 1"]` | `Liveness probe **failed**: sh: curl: not found` | `sh` started fine and couldn't find `curl` (127), so `\|\| exit 1` made the probe exit with 1. That's a real failure, so after 3 the kubelet kills the container |
 
 We tested the readiness form on liveness too. With a bare `["curl", …]` liveness probe, the kubelet logged "errored … unknown state" every 5 seconds for over 3 minutes and **never restarted the pod**. It just sat at `0/1 Running`, 0 restarts. So depending on how the command is written, a missing binary gives you either a restart loop or a pod that's silently never Ready. In both cases the Service gets no endpoints.
 </details>

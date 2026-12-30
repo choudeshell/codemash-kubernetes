@@ -94,24 +94,32 @@ kubectl -n practice-m06 logs deploy/billing-client --tail=8
 <details>
 <summary>What you should see</summary>
 
-```
-02:26:31 last 5s: ok=461 err=14 (RemoteDisconnected x14)  total_err=42    <- applying fixed.yaml (old pods still broken)
-02:26:36 last 5s: ok=482 err=1 (TimeoutError x1)  total_err=43
-02:26:41 last 5s: ok=493 err=0  total_err=43
-...                                                                         <- two more rollouts here
-02:27:31 last 5s: ok=494 err=0  total_err=43
-02:27:36 last 5s: ok=488 err=0  total_err=43
-```
-
-That's zero errors across three graceful rollouts. A pod being replaced now logs:
+This is from a separate run, with the fix applied and then three graceful rollouts:
 
 ```
-02:27:20 meter-api listening on :8080
-02:27:51 SIGTERM received, draining for 3s
-02:27:54 drained, exiting
+03:12:52 last 5s: ok=473 err=1 (RemoteDisconnected x1)  total_err=18                    <- applying fixed.yaml (old pods still broken)
+03:12:57 last 5s: ok=456 err=8 (RemoteDisconnected x7, TimeoutError x1)  total_err=26
+03:13:02 last 5s: ok=484 err=0  total_err=26                                            <- graceful rollout 1 (03:13:01)
+03:13:07 last 5s: ok=485 err=0  total_err=26
+03:13:12 last 5s: ok=495 err=0  total_err=26
+03:13:17 last 5s: ok=486 err=0  total_err=26                                            <- graceful rollout 2 (03:13:15)
+03:13:22 last 5s: ok=488 err=0  total_err=26
+03:13:27 last 5s: ok=489 err=0  total_err=26
+03:13:32 last 5s: ok=486 err=0  total_err=26                                            <- graceful rollout 3 (03:13:30)
+03:13:37 last 5s: ok=487 err=0  total_err=26
+03:13:42 last 5s: ok=485 err=0  total_err=26
+03:13:47 last 5s: ok=480 err=0  total_err=26
 ```
 
-The `Killing` event for that pod was at 02:27:46. The 5 seconds between `Killing` and `SIGTERM` is the `preStop` sleep. You'll also see harmless `Readiness probe failed: HTTP probe failed with statuscode: 503` events on terminating pods, which is the app deliberately reporting that it's on its way out.
+`total_err` stays at 26 through all three graceful rollouts, so none of them dropped a request. A pod being replaced now logs:
+
+```
+03:13:20 meter-api listening on :8080
+03:13:37 SIGTERM received, draining for 3s
+03:13:40 drained, exiting
+```
+
+The `Killing` event for that pod was at 03:13:32. The 5 seconds between `Killing` and `SIGTERM` is the `preStop` sleep. You'll also see harmless `Readiness probe failed: HTTP probe failed with statuscode: 503` events on terminating pods, which is the app deliberately reporting that it's on its way out.
 </details>
 
 What `fixed.yaml` changes:

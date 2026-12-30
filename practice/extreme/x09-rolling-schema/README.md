@@ -110,7 +110,7 @@ Captured on the workshop cluster. Release applied at 03:26:49 and the rollout fi
 03:28:30 recon reads sent=5007 billed=4667 missing=340  | kWh sent=8,819 billed=903,001 drift=+10139.2% | last 5s: billed/sent=   1.00x largest-15min-read=3.0kWh
 ```
 
-Within one second of the release, a v1 aggregator billed a 2,933 kWh 15-minute read. Over about a minute, +894,000 kWh were billed that no meter sent, and 340 reads were lost. Then `billed/sent` goes back to `1.00x` and stays there, so unless you're watching the cumulative numbers, the system looks completely healthy again.
+Within a few seconds of the release (about 4 when we timed it), v1 aggregators were billing 15-minute reads of up to 2,933 kWh. Over about a minute, +894,000 kWh were billed that no meter sent, and 340 reads were lost. Then `billed/sent` goes back to `1.00x` and stays there, so unless you're watching the cumulative numbers, the system looks completely healthy again.
 
 **Pods during the rollout** (a second run, same release):
 

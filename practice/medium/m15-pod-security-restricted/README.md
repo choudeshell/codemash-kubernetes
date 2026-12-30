@@ -79,7 +79,7 @@ pod/rates-api-6f4989d5-87xkw   0/1     CreateContainerConfigError   0          8
 ```
 
 ```
-  Warning  Failed     7s (x2 over 8s)  kubelet            spec.containers{podinfo}: Error: container has runAsNonRoot and image has non-numeric user (app), cannot verify user is non-root (pod: "rates-api-6f4989d5-87xkw_drill-m15(acb417a2-866e-42c6-87e5-f7c3db5a2ca6)", container: podinfo)
+  Warning  Failed     7s (x2 over 8s)  kubelet            spec.containers{podinfo}: Error: container has runAsNonRoot and image has non-numeric user (app), cannot verify user is non-root (pod: "rates-api-6f4989d5-87xkw_practice-m15(acb417a2-866e-42c6-87e5-f7c3db5a2ca6)", container: podinfo)
 ```
 
 Admission passed, because the API server only checks that `runAsNonRoot: true` is set. Now the kubelet has to enforce it, and it can't: the image says `USER app`, a name, and the kubelet won't look inside the image's `/etc/passwd` to translate it. A name could map to UID 0, so it refuses. The podinfo image does run as non-root; it just doesn't say so in a way the kubelet can verify.

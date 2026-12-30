@@ -1,5 +1,5 @@
 # X10 helper: every 5s, total connected subscribers across all rates-client pods + server restarts.
-# Usage: .\exercises\extreme\x10-reconnect-storm\watch-connected.ps1
+# Usage: .\practice\extreme\x10-reconnect-storm\watch-connected.ps1
 $ns = "practice-x10"
 while ($true) {
   $total = 0

@@ -156,7 +156,7 @@ Normal   Killing    pod/api-...-fc5qq  Container api failed liveness probe, will
 
 The connection limit is maxed out, there are 15 rejections/s, and queries take 1.0 to 1.5s. That's ~7x slower than a cold query alone (200ms), ~25x slower than a warm one (50ms). The database survived here because 4 pods x 10 is only slightly above its 30-connection limit. With 40 pods it wouldn't.
 
-**With a 30s outage instead of 75s** (we measured that too): same total outage of `/tariffs` (26s at 0%), 2 lockstep restarts per pod, no `CrashLoopBackOff` yet, and the same `30/30, rejected=7/s` burst on recovery. The longer the dependency is down, the more restarts pile up and the longer back-off adds to the outage.
+**With a 30s outage instead of 75s** (we measured that too): `/tariffs` still went all the way to 0%, but for 26s rather than ~80s. There were 2 lockstep restarts per pod, no `CrashLoopBackOff` yet, and a similar burst on recovery (`30/30, rejected=7/s`). In another 30s run, that burst overloaded the database enough to fail the health checks again, so every pod restarted a third time and `/tariffs` dropped back to 0% for about 6 more seconds. The longer the dependency is down, the more restarts pile up and the longer back-off adds to the outage.
 </details>
 
 ## Why it happens

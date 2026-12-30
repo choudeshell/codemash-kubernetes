@@ -2,7 +2,7 @@
 
 **Difficulty:** Extreme · **Time:** ~45 min · **Concepts:** at-least-once delivery, visibility timeouts, redelivery, CrashLoopBackOff, head-of-line blocking, dead-letter queues, max delivery attempts
 
-> **Signature:** one malformed meter read kills every consumer in turn. `kubectl logs --previous` on each `meter-ingest` pod shows the same message id (`msg=000295`) with a climbing `delivery=` count. The queue logs `redeliver id=000295 deliveries=17`, all 3 consumers end up in `CrashLoopBackOff`, `acked` drops to 0/s, and `depth` climbs by 10 per second (1,489 after 4 minutes) while 10,000 good reads wait behind one bad one.
+> **Signature:** one malformed meter read kills every consumer in turn. `kubectl logs --previous` on each `meter-ingest` pod shows the same message id (`msg=000295`) with a climbing `delivery=` count. The queue logs `redeliver id=000295 deliveries=17`, all 3 consumers end up in `CrashLoopBackOff`, `acked` drops to 0/s, and `depth` climbs by 10 per second (1,489 after 4 minutes) as good reads pile up behind one bad one.
 
 ## The story
 

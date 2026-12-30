@@ -45,7 +45,7 @@ monthly-rollup-b98c49c66-2m688   0/1   CrashLoopBackOff   3 (12s ago)   65s
     Restart Count:  3
 Events:
   Normal   Started    17s (x4 over 67s)  kubelet  spec.containers{rollup}: Started container rollup
-  Warning  BackOff    4s (x5 over 61s)   kubelet  spec.containers{rollup}: Back-off restarting failed container rollup in pod monthly-rollup-b98c49c66-2m688_drill-e19(…)
+  Warning  BackOff    4s (x5 over 61s)   kubelet  spec.containers{rollup}: Back-off restarting failed container rollup in pod monthly-rollup-b98c49c66-2m688_practice-e19(…)
 ```
 
 ```
