@@ -113,7 +113,7 @@ kubectl -n practice-m17 exec deploy/meter-gateway -- python -c "import ssl; prin
 Even after the file inside the pod has been updated:
 
 ```
-Sep 30 03:15:36 2036 GMT
+Dec 27 03:36:21 2036 GMT
 ```
 
 the client still fails:
