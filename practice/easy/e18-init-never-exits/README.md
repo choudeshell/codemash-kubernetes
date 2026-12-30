@@ -6,7 +6,7 @@
 
 ## The story
 
-The usage API kept starting before its database schema was migrated, so a developer moved the migration tool into an init container. That's the textbook fix. They copied the command from the docker-compose file, where the migrator ran as its own service with `--serve` so the team could check migration status in a browser. The deploy has been "in progress" for 20 minutes. The migration logs look perfect.
+The usage API kept starting before its database schema was migrated, so a developer moved the migration tool into an init container, which is the textbook fix. They copied the command from the docker-compose file, where the migrator ran as its own service with `--serve` so the team could check migration status in a browser. The deploy has been "in progress" for 20 minutes, and the migration logs look perfect.
 
 ## Break it
 
@@ -31,7 +31,7 @@ NAME                         READY   STATUS     RESTARTS   AGE
 usage-api-5f78c795c7-grnck   0/1     Init:0/1   0          30s
 ```
 
-`Init:0/1` = zero of one init containers have **completed**. Nothing changes, no matter how long you watch.
+`Init:0/1` means zero of one init containers have **completed**. It stays that way no matter how long you watch.
 
 ```
 Defaulted container "api" out of: api, migrate (init)
@@ -48,7 +48,7 @@ migrate: schema is up to date (3 applied)
 migrate: serving migration status on :8081
 ```
 
-The migration worked. Then it kept going.
+The migration worked, but the process kept running afterwards.
 
 ```
 Init Containers:
@@ -73,9 +73,9 @@ Events:
   Normal  Started    33s   kubelet  spec.initContainers{migrate}: Started container migrate
 ```
 
-**An init container is a step that has to finish.** The kubelet runs init containers one at a time and starts the next one (or the app containers) only after the current one **exits 0**. A process that serves forever never finishes, so the pod stays initializing forever. Nothing has failed, so there are no warnings, no restarts and no crash loop. The Deployment just never becomes available. (After `progressDeadlineSeconds`, 10 minutes by default, the Deployment's `Progressing` condition flips to `False` with `ProgressDeadlineExceeded`. That's the only alarm you'll get.)
+**An init container has to finish.** The kubelet runs init containers one at a time and starts the next one (or the app containers) only after the current one **exits 0**. A process that serves forever never finishes, so the pod stays initializing forever. Nothing has failed, so there are no warnings, no restarts and no crash loop, and the Deployment just never becomes available. (After `progressDeadlineSeconds`, 10 minutes by default, the Deployment's `Progressing` condition flips to `False` with `ProgressDeadlineExceeded`. That's the only alarm you'll get.)
 
-How is this different from [practice p05](../../../practice/quick/ANSWERS.md)? There, the init container is **waiting** for something that doesn't exist, and its logs say so over and over. Here it **succeeded** at its job and then didn't leave. The logs look healthy, and the tell is the init container `State: Running` long after its last useful log line.
+This is different from [practice p05](../../../practice/quick/ANSWERS.md). There, the init container is **waiting** for something that doesn't exist, and its logs say so over and over. Here it **succeeded** at its job and then didn't exit. The logs look healthy, and the clue is that the init container is still `State: Running` long after its last useful log line.
 </details>
 
 ## Fix it
@@ -103,7 +103,7 @@ usage-api-7c4c8f6bdd-pgt6w   1/1     Running   0          5s
 
 ### "But we want the status page"
 
-Since Kubernetes 1.29 (stable in 1.33) you can turn an init container into a **native sidecar** with `restartPolicy: Always`. We tested adding that line to the broken manifest: the pod went `2/2 Running` within seconds. **But read why it was so fast.** A sidecar counts as "started" as soon as it's running (or once its startupProbe passes, if it has one), so the app starts **without waiting for the migrations to finish**. That brings back the exact bug the init container was meant to fix. Keep migrations in a plain init container (or a Job), and put a long-running status page somewhere else.
+Since Kubernetes 1.29 (stable in 1.33) you can turn an init container into a **native sidecar** with `restartPolicy: Always`. We tested adding that line to the broken manifest, and the pod went `2/2 Running` within seconds. The reason it's so fast is a problem, though. A sidecar counts as "started" as soon as it's running (or once its startupProbe passes, if it has one), so the app starts **without waiting for the migrations to finish**. That brings back the exact bug the init container was meant to fix. Keep migrations in a plain init container (or a Job), and put a long-running status page somewhere else.
 
 ## Seen in the wild
 
@@ -111,11 +111,11 @@ This usually happens when a command is copied from docker-compose or a VM's syst
 
 ## Takeaways
 
-- Init containers must **exit 0**. The next init container and the app start only after that.
-- `Init:0/1` + init container `State: Running` + 0 restarts = it's still running. Read its logs (`-c <name>`) to find out whether it's stuck or simply never designed to exit.
+- Init containers must **exit 0**. The next init container or the app only starts after that.
+- `Init:0/1` with the init container in `State: Running` and 0 restarts means it's still running. Read its logs (`-c <name>`) to find out whether it's stuck or was never designed to exit.
 - `kubectl logs` defaults to the main container and tells you which others exist (`Defaulted container … out of: …`).
-- `restartPolicy: Always` on an init container makes it a sidecar that **doesn't block** the app. That's right for proxies and log shippers, wrong for migrations.
-- A stuck init gives no warnings. The only alarm is the Deployment's `ProgressDeadlineExceeded`.
+- `restartPolicy: Always` on an init container makes it a sidecar that **doesn't block** the app. That's what you want for proxies and log shippers, but not for migrations.
+- A stuck init container gives no warnings. The only alarm is the Deployment's `ProgressDeadlineExceeded`.
 
 ## Clean up
 

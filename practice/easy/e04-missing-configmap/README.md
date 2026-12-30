@@ -6,7 +6,7 @@
 
 ## The story
 
-The meter-reading poller pulls interval data from utility APIs. It's being moved from the old cluster to this one. The Deployment YAML is in git. Its ConfigMap (API URL, polling interval) was created by hand on the old cluster two years ago and never made it into git. The pod has been "creating" for an hour.
+The meter-reading poller, which pulls interval data from utility APIs, is being moved from the old cluster to this one. Its Deployment YAML is in git. Its ConfigMap (API URL, polling interval) was created by hand on the old cluster two years ago and never made it into git. The pod has been "creating" for an hour.
 
 ## Break it
 
@@ -49,9 +49,9 @@ Events:
 
 `get configmaps` shows only `kube-root-ca.crt`, which every namespace gets automatically.
 
-The pod was scheduled and the image was pulled. The kubelet then tried to build the container's environment, couldn't, and **never created the container**. So there are no restarts and no logs. It isn't a crash loop. The kubelet just keeps retrying (`x8`).
+The pod was scheduled and the image was pulled. Then the kubelet tried to build the container's environment and couldn't, so it **never created the container**. That's why there are no restarts and no logs. This isn't a crash loop, just the kubelet retrying over and over (`x8`).
 
-ConfigMaps and Secrets are **namespaced**. One with the right name in another namespace doesn't count.
+ConfigMaps and Secrets are **namespaced**, so one with the right name in another namespace doesn't count.
 
 You'll get the same status for a missing Secret in `env`/`envFrom`, or a missing **key** in an existing ConfigMap/Secret (`couldn't find key … in ConfigMap`). Lab 05 uses that one.
 </details>
@@ -68,7 +68,7 @@ kubectl logs -n practice-e04 deploy/meter-poller
 polling http://meter-gateway.practice-e04:9898 every 60s
 ```
 
-You didn't restart anything. The kubelet's next retry found the ConfigMap and started the **same pod**. Once the missing piece exists, a `CreateContainerConfigError` pod recovers on its own.
+You didn't have to restart anything. On its next retry the kubelet found the ConfigMap and started the **same pod**. A pod in `CreateContainerConfigError` recovers on its own once the missing piece exists.
 
 ### What about `optional: true`?
 
@@ -79,21 +79,21 @@ envFrom:
       optional: true
 ```
 
-With that one line (tested with the broken manifest), the pod starts right away... and logs:
+With that one line (tested with the broken manifest), the pod starts right away, but it logs:
 
 ```
 polling  every s
 ```
 
-`optional: true` is right for config that really is optional, such as feature flags with sane defaults in code. For required settings it turns a loud, obvious failure into a quietly wrong app. Prefer failing to start.
+`optional: true` is right for config that really is optional, such as feature flags with sane defaults in code. For a required setting, it swaps an obvious failure for an app that's quietly wrong, so it's better to let the pod fail to start.
 
 ## Takeaways
 
-- `CreateContainerConfigError` = the kubelet couldn't assemble env vars or config for the container. Events name the missing object or key.
-- No container means no logs. Go straight to `describe`.
+- `CreateContainerConfigError` means the kubelet couldn't assemble env vars or config for the container. The events name the missing object or key.
+- There are no logs without a container, so go straight to `describe`.
 - ConfigMaps and Secrets must be in the **same namespace** as the pod.
-- It self-heals once the object exists, so no restart is needed. (Compare a **change** to an existing ConfigMap, which env vars never see without a restart. That's Lab 03.)
-- `optional: true` swaps a startup failure for a runtime surprise. Use it on purpose, not to make an error go away.
+- The pod recovers once the object exists, with no restart needed. (That's different from a **change** to an existing ConfigMap, which env vars never see without a restart. That's Lab 03.)
+- `optional: true` trades a startup failure for a surprise at runtime. Use it on purpose, not to make an error go away.
 
 ## Clean up
 

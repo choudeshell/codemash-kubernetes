@@ -6,9 +6,9 @@
 
 ## The story
 
-`tariff-sync` pulls new utility rates every minute and used to finish in 20 seconds. Last week the utility's rates API slowed down, and each run now takes about 3 minutes. Nobody noticed, because the job still succeeds, every time.
+`tariff-sync` pulls new utility rates every minute and used to finish in 20 seconds. Last week the utility's rates API slowed down, and each run now takes about 3 minutes. Nobody noticed, because the job still succeeds every time.
 
-Then the invoice-api team tries to ship a hotfix, and their deploy just sits there. No crash, no Pending pod, no pod at all. Two teams, one namespace, one budget.
+Then the invoice-api team tries to ship a hotfix, and their deploy just sits there. Nothing crashed and nothing is Pending, because there's no new pod at all. The two teams share one namespace, and one resource budget.
 
 ## Break it
 
@@ -41,7 +41,7 @@ kubectl -n practice-m10 get cronjob tariff-sync -o jsonpath='{.spec.concurrencyP
 <details>
 <summary>What you should find</summary>
 
-The rollout can't create a pod at all. A quota rejection happens at the API server, so **no pod object ever exists to describe.** The error lives on the ReplicaSet:
+The rollout can't create a pod at all. A quota rejection happens at the API server, so there's never a pod object to describe. The error is on the ReplicaSet:
 
 ```
 NAME                     DESIRED   CURRENT   READY   AGE
@@ -61,7 +61,7 @@ Conditions:
 Warning  FailedCreate  replicaset-controller  Error creating: pods "invoice-api-67b765b4f5-2zbf9" is forbidden: exceeded quota: team-budget, requested: requests.memory=64Mi, used: requests.memory=256Mi, limited: requests.memory=256Mi
 ```
 
-Who's using the budget?
+So who's using the budget?
 
 ```
 Resource         Used   Hard
@@ -85,9 +85,9 @@ tariff-sync-29849921   Running   0/1           36s        36s
 02:41:30 waiting on utility rates API... (160s)
 ```
 
-1 invoice-api (64Mi) + 3 overlapping syncs (3 × 64Mi) = 256Mi = the whole quota. `concurrencyPolicy` is `Allow` (the default), so a 3-minute job on a 1-minute schedule always has 3 copies running.
+One invoice-api pod (64Mi) plus 3 overlapping syncs (3 × 64Mi) comes to 256Mi, which is the whole quota. `concurrencyPolicy` is `Allow` (the default), so a 3-minute job on a 1-minute schedule always has 3 copies running.
 
-Wait for the next minute and it gets worse. When the oldest sync finishes, the CronJob's **next** run grabs the freed 64Mi first, because the ReplicaSet controller is backing off after its failures:
+It gets worse if you wait for the next minute. When the oldest sync finishes, the CronJob's next run grabs the freed 64Mi first, because the ReplicaSet controller is backing off after its failures:
 
 ```
 Warning  FailedCreate      job/tariff-sync-29849922   Error creating: pods "tariff-sync-29849922-ppmgk" is forbidden: exceeded quota: team-budget, ...
@@ -95,7 +95,7 @@ Normal   Completed         job/tariff-sync-29849919   Job completed
 Normal   SuccessfulCreate  job/tariff-sync-29849922   Created pod: tariff-sync-29849922-2f7zz
 ```
 
-The batch job keeps winning the race, and the API deploy starves.
+The batch job keeps winning that race, so the API deploy never gets its memory.
 </details>
 
 ## Fix it
@@ -126,7 +126,7 @@ job.batch/tariff-sync-29849923   Complete   1/1           3m4s       3m10s
 job.batch/tariff-sync-29849926   Running    0/1           6s         6s
 ```
 
-Runs 29849924 and 29849925 were **skipped**, not queued:
+Runs 29849924 and 29849925 were skipped, not queued:
 
 ```
 Normal   JobAlreadyActive   cronjob/tariff-sync   Not starting job because prior execution is running and concurrency policy is Forbid
@@ -135,11 +135,11 @@ Normal   JobAlreadyActive   cronjob/tariff-sync   Not starting job because prior
 
 ## Takeaways
 
-- `concurrencyPolicy` defaults to **Allow**. Any job that can run longer than its interval will overlap, and the overlap grows as the job slows down. Choose **Forbid** (skip) or **Replace** (kill the old run) on purpose.
+- `concurrencyPolicy` defaults to `Allow`. Any job that can run longer than its interval will overlap, and the overlap grows as the job slows down. Decide deliberately between `Forbid` (skip) and `Replace` (kill the old run).
 - `activeDeadlineSeconds` on the Job template caps a single run, so a hung run doesn't hold resources forever. `startingDeadlineSeconds` stops a burst of catch-up runs after an outage.
-- A **ResourceQuota** rejection never creates a pod. Look at the **ReplicaSet** (or Job) events for `FailedCreate ... exceeded quota`, and at the Deployment's `ReplicaFailure` condition.
-- Batch and serving workloads sharing a namespace share its quota. Noisy batch jobs can block deploys of things customers use. Separate namespaces (or quotas) for each.
-- Changing a CronJob's policy doesn't touch Jobs that are already running. Clean them up.
+- A ResourceQuota rejection never creates a pod. Look at the ReplicaSet (or Job) events for `FailedCreate ... exceeded quota`, and at the Deployment's `ReplicaFailure` condition.
+- Batch and serving workloads in the same namespace share its quota, so a noisy batch job can block deploys of things customers use. Give each its own namespace (or quota).
+- Changing a CronJob's policy doesn't touch Jobs that are already running. You have to clean those up yourself.
 
 ## Clean up
 

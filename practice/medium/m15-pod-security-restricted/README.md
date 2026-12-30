@@ -8,7 +8,7 @@
 
 Over the weekend the platform team labeled the billing namespaces with the Pod Security `restricted` profile. The rates-api manifest hasn't changed in a year. Monday's deploy prints `created`, the pipeline goes green, and rates-api never comes up.
 
-The pipeline log did contain a yellow `Warning:` line. Nobody reads the yellow lines.
+The pipeline log did contain a yellow `Warning:` line, but nobody reads those.
 
 ## Break it
 
@@ -29,7 +29,7 @@ kubectl -n practice-m15 get events --field-selector reason=FailedCreate
 <details>
 <summary>What you should find</summary>
 
-The apply itself told you, thanks to the `warn` label:
+Thanks to the `warn` label, the apply itself told you:
 
 ```
 namespace/practice-m15 created
@@ -37,7 +37,7 @@ Warning: would violate PodSecurity "restricted:latest": allowPrivilegeEscalation
 deployment.apps/rates-api created
 ```
 
-Note that the Deployment **was** created. PSA checks pods, and for workload objects (Deployments, Jobs…) it only warns. The rejection happens later, when the ReplicaSet tries to create pods:
+Notice that the Deployment was still created. PSA checks pods, and for workload objects (Deployments, Jobs…) it only warns. The rejection happens later, when the ReplicaSet tries to create pods:
 
 ```
 NAME                        READY   UP-TO-DATE   AVAILABLE   AGE
@@ -55,12 +55,12 @@ replicaset.apps/rates-api-9bf9d87f8   2         0         0       5s
 practice-m15   Active   5s    kubernetes.io/metadata.name=practice-m15,pod-security.kubernetes.io/enforce-version=latest,pod-security.kubernetes.io/enforce=restricted,pod-security.kubernetes.io/warn=restricted
 ```
 
-The policy lives on the **namespace**, the failure shows up on the **ReplicaSet**, and the manifest you're editing is the **Deployment**. Three objects; none of them says the whole story alone. The error message is a checklist of what's missing.
+The policy is on the namespace, the failure shows up on the ReplicaSet, and the manifest you're editing is the Deployment, so you won't get the full picture from any one of them. The error message does double as a checklist of what's missing.
 </details>
 
 ## Investigate: stage 2
 
-Do exactly what the message says: the four settings, nothing more.
+Now do exactly what the message says and add the four settings, nothing more.
 
 ```bash
 kubectl apply -f practice/medium/m15-pod-security-restricted/naive-fix.yaml
@@ -71,7 +71,7 @@ kubectl -n practice-m15 describe pod -l app=rates-api            # Events
 <details>
 <summary>What you should find</summary>
 
-Progress: no apply warning, and a pod exists now. But:
+This is progress. There's no apply warning, and a pod exists now. But:
 
 ```
 NAME                           READY   STATUS                       RESTARTS   AGE
@@ -82,9 +82,9 @@ pod/rates-api-6f4989d5-87xkw   0/1     CreateContainerConfigError   0          8
   Warning  Failed     7s (x2 over 8s)  kubelet            spec.containers{podinfo}: Error: container has runAsNonRoot and image has non-numeric user (app), cannot verify user is non-root (pod: "rates-api-6f4989d5-87xkw_drill-m15(acb417a2-866e-42c6-87e5-f7c3db5a2ca6)", container: podinfo)
 ```
 
-Admission passed (the API server only checks that `runAsNonRoot: true` is **set**). Now the **kubelet** has to enforce it, and it can't: the image says `USER app`, a name, and the kubelet won't look inside the image's `/etc/passwd` to translate it. A name could map to UID 0, so it refuses. The podinfo image does run as non-root; it just doesn't say so in a way the kubelet can verify.
+Admission passed, because the API server only checks that `runAsNonRoot: true` is set. Now the kubelet has to enforce it, and it can't: the image says `USER app`, a name, and the kubelet won't look inside the image's `/etc/passwd` to translate it. A name could map to UID 0, so it refuses. The podinfo image does run as non-root; it just doesn't say so in a way the kubelet can verify.
 
-Find the number with a compliant throwaway pod:
+You can find the number with a compliant throwaway pod:
 
 ```bash
 kubectl -n practice-m15 run uid-check --image=ghcr.io/stefanprodan/podinfo:6.7.1 --restart=Never --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"uid-check","image":"ghcr.io/stefanprodan/podinfo:6.7.1","command":["grep","app","/etc/passwd","/etc/group"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
@@ -99,7 +99,7 @@ kubectl -n practice-m15 delete pod uid-check
 /etc/group:app:x:101:app
 ```
 
-(Even the throwaway pod had to be compliant: in this namespace, `kubectl run` without overrides is rejected the same way.)
+(Even the throwaway pod had to be compliant. In this namespace, `kubectl run` without overrides is rejected the same way.)
 </details>
 
 ## Fix it
@@ -139,15 +139,15 @@ uid=100(app) gid=101(app) groups=101(app)
 }
 ```
 
-Same UID the image always used. The difference is that it's now declared and verifiable.
+This is the same UID the image always used. The difference is that it's now declared, so the kubelet can verify it.
 </details>
 
 ## Takeaways
 
-- **Pod Security Admission is configured with namespace labels**: `enforce` (reject pods), `warn` (warning at apply time), `audit` (audit log). Check `kubectl get ns <ns> --show-labels` whenever pods mysteriously don't exist.
-- PSA rejects **pods**, not Deployments. The Deployment is created; the error is a `FailedCreate` on the ReplicaSet (same place as quota rejections in E07).
+- Pod Security Admission is configured with namespace labels: `enforce` (reject pods), `warn` (warning at apply time), `audit` (audit log). Check `kubectl get ns <ns> --show-labels` whenever pods mysteriously don't exist.
+- PSA rejects pods, not Deployments. The Deployment is created, and the error is a `FailedCreate` on the ReplicaSet (same place as quota rejections in E07).
 - `restricted` requires: `runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, and `seccompProfile` `RuntimeDefault` or `Localhost`, plus no host namespaces, hostPath, or privileged mode.
-- `runAsNonRoot: true` + an image with a **named** `USER` = `CreateContainerConfigError`. Set a numeric `runAsUser` (or build images with `USER 10001`).
+- `runAsNonRoot: true` with an image that has a named `USER` gives you `CreateContainerConfigError`. Set a numeric `runAsUser` (or build images with `USER 10001`).
 - Before tightening a namespace, preview it with a server-side dry run. It lists existing pods that would violate the new level:
 
   ```
@@ -157,7 +157,7 @@ Same UID the image always used. The difference is that it's now declared and ver
   namespace/practice-m15 labeled (server dry run)
   ```
 
-  Existing pods keep running when you change `enforce`; only new pods are rejected. That's why the breakage shows up at the next deploy, not when the label goes on.
+  Existing pods keep running when you change `enforce`, and only new pods are rejected. That's why the breakage shows up at the next deploy, not when the label goes on.
 
 ## Seen in the wild
 

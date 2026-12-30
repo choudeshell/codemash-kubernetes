@@ -8,7 +8,7 @@
 
 The observability team ships a meter-metrics agent that scrapes exporters bound to the node's localhost and must be reachable on the node IP. The quickest way to get there is `hostNetwork: true`, and that part works. The agent also pushes node readings to the `usage-api` Service, and every push fails with a DNS error.
 
-The usage-api team checks from a debug pod: the name resolves, the Service answers. "Works from my pod." It does. Their pod isn't on the host network.
+The usage-api team checks from a debug pod, where the name resolves and the Service answers. "Works from my pod," they say, and it does, because their pod isn't on the host network.
 
 ## Break it
 
@@ -33,7 +33,7 @@ kubectl -n practice-m11 get pod -l app=meter-metrics-agent -o jsonpath='{.items[
 <details>
 <summary>What you should find</summary>
 
-The agent's IP is the **node's** IP, not a 10.42.x.x pod IP:
+The agent has the node's IP, not a 10.42.x.x pod IP:
 
 ```
 NAME                                   READY   STATUS    RESTARTS   AGE   IP            NODE
@@ -47,7 +47,7 @@ meter-metrics-agent on k3d-hardparts-agent-0 listening on :39117
 ERROR pushing readings to usage-api.practice-m11.svc.cluster.local: <urlopen error [Errno -3] Try again>
 ```
 
-The normal pod resolves it. The agent can't, but it **can** reach the Service by IP, so networking is fine and only DNS is broken:
+The normal pod resolves the name and the agent can't. But the agent can reach the Service by IP, so networking is fine and only DNS is broken:
 
 ```
 Name:	usage-api.practice-m11.svc.cluster.local
@@ -60,7 +60,7 @@ wget: bad address 'usage-api.practice-m11.svc.cluster.local'
   "version": "6.7.1",
 ```
 
-The two resolv.conf files tell the story. The normal pod:
+The difference is in the two resolv.conf files. Here's the normal pod:
 
 ```
 search practice-m11.svc.cluster.local svc.cluster.local cluster.local
@@ -68,7 +68,7 @@ nameserver 10.43.0.10
 options ndots:5
 ```
 
-The hostNetwork agent:
+And the hostNetwork agent:
 
 ```
 nameserver 192.168.65.254
@@ -79,7 +79,7 @@ options ndots:0
 true ClusterFirst
 ```
 
-The spec says `dnsPolicy: ClusterFirst` (the default), which looks like it should mean cluster DNS. But the docs spell out the exception: **a hostNetwork pod with `ClusterFirst` falls back to the `Default` policy**, which means "use the node's resolver". On this k3d node that's Docker's DNS proxy (`192.168.65.254`), which has never heard of `svc.cluster.local`. On a cloud VM it would be the VPC resolver, with the same result. Public names (`ghcr.io`) still resolve, which is why the agent's other features look healthy.
+The spec says `dnsPolicy: ClusterFirst` (the default), which looks like it should mean cluster DNS. The docs spell out an exception, though: a hostNetwork pod with `ClusterFirst` falls back to the `Default` policy, which means "use the node's resolver". On this k3d node that's Docker's DNS proxy (`192.168.65.254`), which knows nothing about `svc.cluster.local`. On a cloud VM it would be the VPC resolver, with the same result. Public names (`ghcr.io`) still resolve, which is why the agent's other features look healthy.
 
 `Errno -3 Try again` is musl's (Alpine's) way of saying the lookup failed. glibc images say `Temporary failure in name resolution` or `Name or service not known`.
 </details>
@@ -108,17 +108,17 @@ options ndots:5
 agent_up 1
 ```
 
-One line: `dnsPolicy: ClusterFirstWithHostNet`. The pod keeps the node's network (same 172.20.0.4 IP, port 39117 answers on the node) but gets the cluster resolver.
+The fix is one line, `dnsPolicy: ClusterFirstWithHostNet`. The pod keeps the node's network (same 172.20.0.4 IP, port 39117 answers on the node) but gets the cluster resolver.
 
-Look at `strategy: Recreate` in both files. It's there because the first version of this exercise used the default RollingUpdate, and applying the fix hung at `1 old replicas are pending termination`. The surge pod sat `Pending` with `1 node(s) didn't have free ports for the requested pod ports`. With hostNetwork, the containerPort **is** a port on the node, so two copies can't share one node, and this cluster has only one schedulable worker. DaemonSets (the usual home for agents like this) roll one node at a time, so they don't hit this.
+You may have noticed `strategy: Recreate` in both files. It's there because the first version of this exercise used the default RollingUpdate, and applying the fix hung at `1 old replicas are pending termination`. The surge pod sat `Pending` with `1 node(s) didn't have free ports for the requested pod ports`. With hostNetwork, the containerPort is a port on the node, so two copies can't share one node, and this cluster has only one schedulable worker. DaemonSets (the usual home for agents like this) roll one node at a time, so they don't hit this.
 </details>
 
 ## Takeaways
 
-- `hostNetwork: true` + default `dnsPolicy` = **node DNS, not cluster DNS**. `ClusterFirst` is silently downgraded. Always pair hostNetwork with `dnsPolicy: ClusterFirstWithHostNet` if the pod talks to Services by name.
+- A pod with `hostNetwork: true` and the default `dnsPolicy` gets node DNS, not cluster DNS, because `ClusterFirst` is silently downgraded. If the pod talks to Services by name, always pair hostNetwork with `dnsPolicy: ClusterFirstWithHostNet`.
 - Debug DNS by comparing `/etc/resolv.conf` between the failing pod and a working one. A missing `search …svc.cluster.local` line is a giveaway.
-- "Reachable by IP, not by name" = DNS. Prove it with the ClusterIP before you open a network ticket.
-- hostNetwork ports are node ports: one pod per node per port, rolling updates can deadlock, and you can clash with anything else on the host. Use a DaemonSet or `Recreate`.
+- If something is reachable by IP but not by name, it's DNS. Test with the ClusterIP before you open a network ticket.
+- hostNetwork ports are node ports. You get one pod per node per port, rolling updates can deadlock, and you can clash with anything else on the host. Use a DaemonSet or `Recreate`.
 
 ## Seen in the wild
 

@@ -6,9 +6,9 @@
 
 ## The story
 
-The tariff-loader keeps every utility's rate tables in memory so invoice calculation never waits on the database. It ran for a year in the old shared namespace. The team moved it to its own namespace, created from the platform team's new namespace template. Same image, same manifest, unchanged.
+The tariff-loader keeps every utility's rate tables in memory so invoice calculation never waits on the database. It ran for a year in the old shared namespace. Then the team moved it to its own namespace, created from the platform team's new namespace template, with the same image and an unchanged manifest.
 
-Now it crash-loops, and the post-mortem draft says "we don't set memory limits, so it can't be a memory limit." `describe` says otherwise.
+Now it crash-loops, and the post-mortem draft says "we don't set memory limits, so it can't be a memory limit." The `describe` output disagrees.
 
 ## Break it
 
@@ -28,7 +28,7 @@ kubectl -n practice-m04 get limitrange
 kubectl -n practice-m04 describe limitrange
 ```
 
-The key move: **compare what you asked for (the Deployment) with what you got (the Pod).** When they differ, something in between changed it.
+The useful step here is to compare what you asked for (the Deployment) with what you got (the Pod). If they differ, something in between changed it.
 
 <details>
 <summary>What you should find</summary>
@@ -49,7 +49,7 @@ Annotations:      kubernetes.io/limit-ranger: LimitRanger plugin set: cpu, memor
       memory:     32Mi
 ```
 
-`--previous` logs stop between 60 and 70MB:
+The `--previous` logs stop between 60 and 70MB:
 
 ```
 tariff-loader starting
@@ -59,9 +59,9 @@ loaded tariff region 5/11 (50MB)
 loaded tariff region 6/11 (60MB)
 ```
 
-> If you get `unable to retrieve container logs`, the current container just died too. Wait a few seconds and try again.
+> If you get `unable to retrieve container logs`, the current container has just died too. Wait a few seconds and try again.
 
-What you asked for vs what you got:
+Here's what you asked for, compared with what you got:
 
 ```
 $ kubectl -n practice-m04 get deploy tariff-loader -o jsonpath='{...resources}'
@@ -70,7 +70,7 @@ $ kubectl -n practice-m04 get pod -l app=tariff-loader -o jsonpath='{...resource
 {"limits":{"cpu":"500m","memory":"64Mi"},"requests":{"cpu":"25m","memory":"32Mi"}}
 ```
 
-The source:
+And here's where it came from:
 
 ```
 Name:       tenant-defaults
@@ -81,7 +81,7 @@ Container   cpu       -    -    25m              500m           -
 Container   memory    -    -    32Mi             64Mi           -
 ```
 
-A **LimitRange** is enforced by an admission controller. When a pod is created, any container missing requests or limits gets the namespace defaults written **into the pod spec**. The Deployment never changes, so reading the manifest or `git blame` will never show you this value.
+A LimitRange is enforced by an admission controller. When a pod is created, any container missing requests or limits gets the namespace defaults written into the pod spec. The Deployment never changes, so you won't find this value by reading the manifest or running `git blame`.
 </details>
 
 ## Fix it
@@ -107,21 +107,21 @@ NAME                             CPU(cores)   MEMORY(bytes)
 tariff-loader-5fb856bbbd-5t5db   5m           113Mi
 ```
 
-And one more surprise in the annotation:
+The annotation has one more surprise:
 
 ```
 {"kubernetes.io/limit-ranger":"LimitRanger plugin set: cpu limit for container loader"}
 ```
 
-`fixed.yaml` set memory requests and limits and a CPU request, but **no CPU limit**, so the LimitRange filled in its 500m default. Defaults are applied **per field**, not per container. If you truly want no CPU limit in this namespace, the LimitRange has to change.
+`fixed.yaml` set memory requests and limits and a CPU request, but no CPU limit, so the LimitRange filled in its 500m default. Defaults are applied per field, not per container. If you really want no CPU limit in this namespace, the LimitRange has to change.
 </details>
 
 ## Takeaways
 
-- "We don't set limits" is never a guarantee. **The pod spec is the truth, not your manifest.** Check `kubectl get pod -o yaml`, not the Deployment.
-- When a value appears that nobody wrote, look for admission: `kubectl get limitrange,resourcequota -n <ns>` and annotations like `kubernetes.io/limit-ranger`. (Policy engines like Kyverno and Gatekeeper and service-mesh injectors also mutate pods.)
-- LimitRange defaults apply **at pod creation** only. Changing a LimitRange doesn't touch running pods. They pick it up on their next restart or rollout, which makes the cause look unrelated to the change.
-- Defaults fill in **each missing field** separately. Setting memory doesn't stop a default CPU limit from being injected.
+- "We don't set limits" doesn't mean there aren't any. To see what's actually running, check the pod spec with `kubectl get pod -o yaml` instead of the Deployment.
+- When a value shows up that nobody wrote, look at admission: `kubectl get limitrange,resourcequota -n <ns>` and annotations like `kubernetes.io/limit-ranger`. (Policy engines like Kyverno and Gatekeeper and service-mesh injectors also mutate pods.)
+- LimitRange defaults only apply at pod creation. Changing a LimitRange doesn't touch running pods. They pick it up on their next restart or rollout, which can make the cause look unrelated to the change.
+- Each missing field is filled in separately, so setting memory doesn't stop a default CPU limit from being injected.
 
 ## Clean up
 

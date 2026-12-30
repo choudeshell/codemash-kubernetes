@@ -2,9 +2,9 @@
 
 **Time:** 15 min · **Concepts:** Pods, Deployments, Services, ConfigMaps, Secrets, probes, `describe`, events, logs
 
-You can't spot broken if you've never looked hard at working. So before we break anything, we look at something that works and read all of it.
+It's hard to spot a broken app if you've never looked closely at a working one. So before we break anything, we'll deploy something that works and read through all of it.
 
-Everything in [web.yaml](web.yaml) is correct. A ConfigMap, a Secret, a Deployment with two replicas, probes, requests and limits, and a Service in front of it.
+Everything in [web.yaml](web.yaml) is correct. There's a ConfigMap, a Secret, and a two-replica Deployment with probes, requests, and limits, plus a Service in front of it.
 
 ## Deploy it
 
@@ -14,7 +14,7 @@ kubectl rollout status deploy/web
 kubectl get pods -o wide
 ```
 
-Two pods, `1/1`, `Running`, 0 restarts, both on `k3d-hardparts-agent-0`. Remember those columns. You'll read them a hundred times today.
+You should see two pods, both `1/1` and `Running` with 0 restarts, on `k3d-hardparts-agent-0`. Get used to those columns, because you'll be reading them all day.
 
 ## Read describe, top to bottom
 
@@ -24,15 +24,15 @@ kubectl describe pod -l app=web
 
 Find each of these and say out loud what it means:
 
-- **Node.** Where it landed. Why that node and not the other two? (Hint: taints.)
-- **Labels.** `app=web`. The Service finds the pods by this.
-- **Containers → State.** `Running`, and a `Started` time.
-- **Last State.** Empty. Nothing has died. Good.
-- **Limits / Requests.** 64Mi limit, 32Mi and 50m requested.
-- **Liveness / Readiness.** What they hit, how often, and how many failures before something happens.
-- **Environment.** The ConfigMap and the Secret both show up here.
-- **Conditions.** `Ready True`.
-- **Events.** At the very bottom. Read this part first every time from now on.
+- **Node:** where the pod landed. Why that node and not the other two? (Hint: taints.)
+- **Labels:** `app=web`, which is how the Service finds the pods.
+- **Containers → State:** `Running`, with a `Started` time.
+- **Last State:** empty, because no container has died yet.
+- **Limits / Requests:** a 64Mi limit, with 32Mi and 50m requested.
+- **Liveness / Readiness:** what the probes hit, how often, and how many failures it takes before something happens.
+- **Environment:** the ConfigMap and the Secret both show up here.
+- **Conditions:** `Ready True`.
+- **Events:** at the very bottom. From now on, read this part first.
 
 ## Read the events
 
@@ -40,9 +40,9 @@ Find each of these and say out loud what it means:
 kubectl get events --sort-by=.lastTimestamp
 ```
 
-A healthy pod's life is boring: `Scheduled`, `Pulled`, `Created`, `Started`. That's the whole story. Every lab today adds a line to this list that shouldn't be there.
+A healthy pod only has a few events: `Scheduled`, `Pulled`, `Created`, `Started`. As you go through the labs, look for the lines that don't belong in that list.
 
-Events are namespaced and they expire after about an hour. If something broke yesterday, the events are gone.
+Events are namespaced, and they expire after about an hour. If something broke yesterday, its events are already gone.
 
 ## Read the logs, and the logs of the one that died
 
@@ -51,7 +51,7 @@ kubectl logs deploy/web
 kubectl logs deploy/web --previous
 ```
 
-The second one errors: `previous terminated container ... not found`. On a healthy pod that's good news. Nothing has died, so there's nothing to show.
+The second command fails with `previous terminated container ... not found`. On a healthy pod that's what you want to see, since it means no container has died.
 
 ## Hit it through the Service
 
@@ -61,7 +61,7 @@ kubectl get endpointslices -l kubernetes.io/service-name=web
 kubectl exec deploy/web -- wget -qO- http://web/ | head -8
 ```
 
-The EndpointSlice lists both pod IPs. That's the Service's selector matching the pods' labels. When that list is empty, nothing reaches your app no matter how healthy it is. Lab 06 is about exactly that.
+The EndpointSlice lists both pod IPs because the Service's selector matches the pods' labels. When that list is empty, the Service can't send traffic to your app, however healthy the app is. You'll see that happen in Lab 06.
 
 ## The three commands
 
@@ -71,8 +71,8 @@ The EndpointSlice lists both pod IPs. That's the Service's selector matching the
 | `kubectl get events` | What has the cluster been complaining about lately? |
 | `kubectl logs --previous` | What did the container say right before it died? |
 
-That's most of it. The rest of the day is learning which one to reach for first.
+These three will get you through most of the labs. The harder part is learning which one to try first.
 
 ## Clean up
 
-Leave it running. Lab 01 and the practice round use it as background noise.
+Leave it running. Lab 01 and the practice round use it as a healthy workload in the background.

@@ -6,7 +6,7 @@
 
 ## The story
 
-The tariff loader pulls utility rate schedules and calculates every customer's bill. Its region and the time-of-use billing flag come from the `tariff-settings` ConfigMap. Ops switched the region to `PJM-EAST` and turned on time-of-use billing, then restarted the pods (they know env vars only update on restart). Customers in the Mid-Atlantic are still being billed on Texas ERCOT rates with flat pricing. Ops restarts it again. Nothing changes.
+The tariff loader pulls utility rate schedules and calculates every customer's bill. Its region and the time-of-use billing flag come from the `tariff-settings` ConfigMap. Ops switched the region to `PJM-EAST` and turned on time-of-use billing, then restarted the pods (they know env vars only update on restart). Customers in the Mid-Atlantic are still being billed on Texas ERCOT rates with flat pricing, and restarting again doesn't change anything.
 
 ## Break it
 
@@ -50,7 +50,7 @@ ERCOT
 false
 ```
 
-`printenv` inside the container is the ground truth. It shows what the process got, whatever the YAML says. The disagreement is between the ConfigMap and the container, so look at how the container is built:
+`printenv` inside the container shows what the process actually got, whatever the YAML says. The ConfigMap and the container disagree, so look at how the container is built:
 
 ```
     Environment Variables from:
@@ -60,7 +60,7 @@ false
       TOU_BILLING_ENABLED:  false
 ```
 
-Both sources set the same names. **Kubernetes doesn't treat that as an error and doesn't warn you. `env:` always wins over `envFrom:`**, no matter which one comes first in the YAML. `envFrom` gives you a bulk set of defaults, and each `env:` entry overrides one of them. (If two `envFrom` sources share a key, the one listed **last** wins.)
+Both sources set the same names. Kubernetes doesn't treat that as an error and doesn't warn you. **`env:` always wins over `envFrom:`**, no matter which one comes first in the YAML. `envFrom` gives you a bulk set of defaults, and each `env:` entry overrides one of them. (If two `envFrom` sources share a key, the one listed **last** wins.)
 
 `rollout restart` makes new pods from the same template, so they get the same override:
 
@@ -70,9 +70,9 @@ deployment.apps/tariff-loader restarted
 ERCOT
 ```
 
-Restarting is the right fix when a ConfigMap changed and the pods have stale values. Here the values aren't stale. They're overridden, and restarting can't fix that.
+Restarting is the right fix when a ConfigMap changed and the pods have stale values. Here the values are overridden, not stale, so restarting can't help.
 
-Handy: `kubectl set env deploy/tariff-loader -n practice-e13 --list` prints only the explicit `env:` entries (not the `envFrom` keys). Here that list is exactly the overrides:
+A handy command here is `kubectl set env deploy/tariff-loader -n practice-e13 --list`, which prints only the explicit `env:` entries (not the `envFrom` keys). In this case that list is exactly the overrides:
 
 ```
 # Deployment tariff-loader, container loader
@@ -110,11 +110,11 @@ This usually starts with a debugging session: someone hardcodes `env: - name: RE
 
 ## Takeaways
 
-- **`env:` beats `envFrom:`** silently. Among several `envFrom` sources, the last one wins.
-- `kubectl exec <pod> -- printenv NAME` is the ground truth for what the process actually sees.
-- `kubectl describe pod` shows both sources: `Environment Variables from:` (envFrom) and `Environment:` (env). The same name in both means an override.
-- Restarting fixes **stale** env vars. It doesn't fix **overridden** ones.
-- Give each variable one source of truth.
+- `env:` beats `envFrom:`, and it does so silently. Among several `envFrom` sources, the last one wins.
+- Use `kubectl exec <pod> -- printenv NAME` to see what the process actually got.
+- `kubectl describe pod` shows both sources: `Environment Variables from:` (envFrom) and `Environment:` (env). If the same name is in both, it's being overridden.
+- Restarting fixes stale env vars, but not overridden ones.
+- Set each variable in only one place.
 
 ## Clean up
 

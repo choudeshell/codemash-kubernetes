@@ -6,14 +6,14 @@
 
 Finance publishes the 2026-Q1 tariff. You update the ConfigMap, `kubectl apply` reports success, and you close the ticket. Three days later a customer asks why their bill uses last quarter's rates.
 
-Nobody did anything wrong. Kubernetes did exactly what it promised. It just never promised to restart your app.
+Nothing failed here. Kubernetes stored the new ConfigMap just as you asked, but it doesn't restart your app when a ConfigMap changes.
 
 ## Set up
 
 ```bash
 kubectl apply -f labs/03-configmap/app.yaml
 kubectl rollout status deploy/pricing-api
-./labs/03-configmap/check.sh          # Windows: .\breaks\03-configmap\check.ps1
+./labs/03-configmap/check.sh          # Windows: .\labs\03-configmap\check.ps1
 ```
 
 All three read `2025-Q4`.
@@ -26,7 +26,7 @@ kubectl get pods -l app=pricing-api      # note RESTARTS and AGE
 ./labs/03-configmap/check.sh
 ```
 
-Now wait 60 to 90 seconds and run `check.sh` again. **Predict before you look:** which of the three will change?
+Now wait 60 to 90 seconds and run `check.sh` again. Before you look, guess which of the three will change.
 
 ## Investigate
 
@@ -50,25 +50,25 @@ After about a minute:
 
 | How the config gets in | Updates on ConfigMap change? |
 |---|---|
-| `env` / `envFrom` | **Never.** Copied once when the container starts. |
-| Volume mount (whole ConfigMap) | **Yes, eventually** (kubelet sync, typically up to ~60-90s). Your app still has to re-read the file. |
-| Volume mount with `subPath` | **Never.** It's a bind mount of one file at start time. |
+| `env` / `envFrom` | Never. The value is copied once, when the container starts. |
+| Volume mount (whole ConfigMap) | Yes, eventually (kubelet sync, typically up to ~60-90s). Your app still has to re-read the file. |
+| Volume mount with `subPath` | Never. It's a bind mount of a single file, made at start time. |
 
-Even case 2 doesn't help most apps, because they read config once at startup.
+Even the volume mount doesn't help most apps, because they only read their config at startup.
 
-The deeper rule: **a Deployment only rolls out when its pod template changes.** Editing a ConfigMap doesn't touch the pod template, so the Deployment has no reason to act.
+The rule behind all of this is that **a Deployment only rolls out when its pod template changes**. Editing a ConfigMap doesn't touch the pod template, so the Deployment has no reason to do anything.
 </details>
 
 ## Fix it
 
-Quick fix (what you'll actually do at 2am):
+The quick fix, and the one you'd reach for at 2am, is to restart the pods:
 
 ```bash
 kubectl rollout restart deploy/pricing-api
 ./labs/03-configmap/check.sh
 ```
 
-Durable fix: version the ConfigMap name so a config change **is** a pod template change.
+The longer-term fix is to put a version in the ConfigMap's name, so that changing the config also changes the pod template.
 
 ```bash
 kubectl apply -f labs/03-configmap/fixed.yaml
@@ -78,10 +78,10 @@ kubectl rollout status deploy/pricing-api
 
 ## Takeaways
 
-- `apply` succeeding means the API server stored your object. It says nothing about whether running pods noticed.
-- Secrets behave **exactly** the same way. Rotated a DB password via a Secret? Running pods still have the old one in their env.
-- Patterns that make config changes trigger rollouts: versioned/immutable ConfigMaps, Kustomize `configMapGenerator` (adds a hash suffix), Helm `checksum/config` annotation, or a reloader controller.
-- When behavior doesn't match config, compare **pod start time** with **config change time**.
+- A successful `apply` means the API server stored your object. It doesn't tell you whether running pods picked up the change.
+- Secrets behave exactly the same way. If you rotate a DB password through a Secret, running pods still have the old one in their env.
+- There are several ways to make config changes trigger a rollout: versioned/immutable ConfigMaps, Kustomize `configMapGenerator` (adds a hash suffix), Helm `checksum/config` annotation, or a reloader controller.
+- When an app's behavior doesn't match its config, compare the pod's start time with the time the config changed.
 
 ## Clean up
 

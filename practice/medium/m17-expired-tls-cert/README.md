@@ -8,7 +8,7 @@
 
 The meter-gateway accepts meter reads over HTTPS with a certificate from the internal "Utility Billing Test CA". The ingest client verifies it, as it should. A year ago someone generated the cert, stored it in a Secret, and moved on.
 
-At midnight on September 30th every meter read started failing. The gateway's logs are clean, because from its side nothing is wrong: it presents its certificate and the client hangs up. The gateway team says "not us". The ingest team says "the gateway is rejecting us". Both are looking at the wrong half.
+At midnight on September 30th every meter read started failing. The gateway's logs are clean, because from its side nothing is wrong: it presents its certificate and the client hangs up. The gateway team says "not us", the ingest team says "the gateway is rejecting us", and neither is looking at the certificate.
 
 ## Break it
 
@@ -18,7 +18,7 @@ kubectl -n practice-m17 get pods
 kubectl -n practice-m17 logs deploy/meter-ingest-client -f          # Ctrl-C
 ```
 
-> The certificates in `certs/` are **test data only** (they were made by `gen-certs.sh` / `gen-certs.ps1`, and the private keys are in the repo). The "expired" cert ends on 2026-09-30. If you want to regenerate everything, run `./practice/medium/m17-expired-tls-cert/gen-certs.sh` (or `gen-certs.ps1` in PowerShell; needs `openssl` on PATH, which Git for Windows includes).
+> The certificates in `certs/` are test data only (they were made by `gen-certs.sh` / `gen-certs.ps1`, and the private keys are in the repo). The "expired" cert ends on 2026-09-30. If you want to regenerate everything, run `./practice/medium/m17-expired-tls-cert/gen-certs.sh` (or `gen-certs.ps1` in PowerShell; needs `openssl` on PATH, which Git for Windows includes).
 
 ## Investigate
 
@@ -28,13 +28,13 @@ kubectl -n practice-m17 get secret meter-gateway-tls                 # TYPE, DAT
 kubectl -n practice-m17 describe secret meter-gateway-tls            # sizes only, never contents
 ```
 
-**Look inside the certificate.** With openssl on your machine (the pipe works the same in bash, zsh and PowerShell 7):
+Next, look inside the certificate. If you have openssl on your machine (the pipe works the same in bash, zsh and PowerShell 7):
 
 ```bash
 kubectl -n practice-m17 get secret meter-gateway-tls -o go-template='{{index .data "tls.crt" | base64decode}}' | openssl x509 -noout -dates -subject -ext subjectAltName
 ```
 
-With **only kubectl** (no openssl needed), ask the pod's Python to decode the file it actually mounted:
+If you only have kubectl, ask the pod's Python to decode the file it actually mounted:
 
 ```bash
 kubectl -n practice-m17 exec deploy/meter-gateway -- python -c "import ssl,pprint; pprint.pprint(ssl._ssl._test_decode_cert('/tls/tls.crt'))"
@@ -48,13 +48,13 @@ kubectl -n practice-m17 exec deploy/meter-ingest-client -- date -u
 03:16:08 ERROR https://meter-gateway.practice-m17.svc:443/: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: certificate has expired (_ssl.c:1010)>
 ```
 
-The gateway:
+And from the gateway:
 
 ```
 meter-gateway serving HTTPS on :8443 with /tls/tls.crt
 ```
 
-That's all. A TLS server doesn't validate its own certificate, and the failed handshakes aren't logged by most servers. **Certificate errors show up on the side that verifies: the client.**
+That's all it logs. A TLS server doesn't validate its own certificate, and most servers don't log the failed handshakes. Certificate errors show up on the side that does the verifying, which is the client.
 
 ```
 notBefore=Sep 30 00:00:00 2025 GMT
@@ -81,15 +81,15 @@ Sat Oct  3 03:13:43 UTC 2026
 
 `notAfter` is in the past. The SANs are fine and the issuer is the CA the client trusts, so expiry is the only problem.
 
-What to read in `openssl x509` output:
+Here's what to look for in `openssl x509` output:
 
 | Field | Question it answers | Client error when wrong |
 |---|---|---|
-| `notBefore` / `notAfter` | Is it valid **now**? (Check the clocks too.) | `certificate has expired` / `certificate is not yet valid` |
-| `subjectAltName` | Is it valid for the **name the client used**? (CN is ignored by modern clients.) | `Hostname mismatch` / `IP address mismatch` |
+| `notBefore` / `notAfter` | Is it valid now? (Check the clocks too.) | `certificate has expired` / `certificate is not yet valid` |
+| `subjectAltName` | Is it valid for the name the client used? (CN is ignored by modern clients.) | `Hostname mismatch` / `IP address mismatch` |
 | `issuer` | Does the client trust whoever signed it? | `unable to get local issuer certificate` |
 
-The last two, captured from the same client pod after the fix, by calling the gateway by ClusterIP (not in the SANs) and without the internal CA:
+To capture the last two, the same client pod called the gateway after the fix, once by ClusterIP (not in the SANs) and once without the internal CA:
 
 ```
 certificate verify failed: IP address mismatch, certificate is not valid for '10.43.196.76'. (_ssl.c:1010)
@@ -122,7 +122,7 @@ the client still fails:
 03:14:51 ERROR https://meter-gateway.practice-m17.svc:443/: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: certificate has expired (_ssl.c:1010)>
 ```
 
-This is Lab 03 again. The kubelet **did** update the mounted Secret (that took about a minute). But the server read the certificate **once, at startup**, into memory, and it keeps presenting the old one. Most servers (nginx, many Go/Java/.NET/Python apps) behave this way unless they're specifically built to watch and reload.
+It's the same behavior as Lab 03. The kubelet did update the mounted Secret (that took about a minute). But the server read the certificate once, at startup, and keeps presenting the old one from memory. Most servers (nginx, many Go/Java/.NET/Python apps) behave this way unless they're specifically built to watch and reload.
 </details>
 
 Restart it to load the new certificate:
@@ -140,15 +140,15 @@ kubectl -n practice-m17 logs deploy/meter-ingest-client --tail=2
 
 ## Takeaways
 
-- **TLS errors appear on the client.** A server with an expired certificate looks perfectly healthy in its own logs and probes (unless the probe speaks TLS and verifies).
-- Read a cert with `openssl x509 -noout -dates -subject -ext subjectAltName`. Get it out of a Secret with `-o go-template='{{index .data "tls.crt" | base64decode}}'`. No openssl? Decode it with whatever runtime is in the pod.
-- Three questions, three error messages: valid **now** (dates), valid for **this name** (SAN), signed by **someone I trust** (issuer).
+- TLS errors appear on the client. A server with an expired certificate looks perfectly healthy in its own logs and probes (unless the probe speaks TLS and verifies).
+- Read a cert with `openssl x509 -noout -dates -subject -ext subjectAltName`. You can get it out of a Secret with `-o go-template='{{index .data "tls.crt" | base64decode}}'`. If you don't have openssl, decode it with whatever runtime is in the pod.
+- There are three things to check, each with its own error message: whether the cert is valid now (dates), valid for this name (SAN), and signed by someone the client trusts (issuer).
 - Updating a Secret updates the mounted file, not the running process. Plan a restart (or a reloader) as part of every rotation.
-- Expiry is a calendar problem. Automate issuance and renewal (cert-manager or your platform's equivalent) and alert on `notAfter` well before it arrives.
+- You know the expiry date well in advance, so automate issuance and renewal (cert-manager or your platform's equivalent) and alert on `notAfter` well before it arrives.
 
 ## Seen in the wild
 
-Internal certificates (service-to-service TLS, webhooks, mTLS between components, admission webhooks' serving certs) are often created by hand or by a one-time script with a one-year validity, and nobody owns renewal. They expire on a quiet night and take down everything that verifies them at once. Even with automated renewal, a common partial outage is the one in this exercise: the Secret was renewed on time but the app never reloaded it, so it fails at the old expiry date anyway.
+Internal certificates (service-to-service TLS, webhooks, mTLS between components, admission webhooks' serving certs) are often created by hand or by a one-time script with a one-year validity, and nobody owns renewal. When they expire, everything that verifies them goes down at once. Even with automated renewal, a common partial outage is the one in this exercise: the Secret was renewed on time but the app never reloaded it, so it fails at the old expiry date anyway.
 
 ## Clean up
 

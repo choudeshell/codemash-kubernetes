@@ -2,13 +2,13 @@
 
 **Difficulty:** Extreme · **Time:** ~45 min · **Concepts:** kube-proxy per-connection balancing, HTTP keep-alive, HPA averaging, CPU throttling, headless Services, client-side load balancing, L7 proxies
 
-> **Signature:** the HPA scales `tariff-calc` from 1 to 4 replicas and then reports a calm `cpu: 31%/40%`. `kubectl top pods` shows **one pod pinned at its 250m CPU limit and three at 1m**. The new pods log `0.0 quotes/s`. Throughput and latency are exactly what they were with one replica. The Service, EndpointSlice, and readiness are all fine.
+> **Signature:** the HPA scales `tariff-calc` from 1 to 4 replicas and then reports a calm `cpu: 31%/40%`. `kubectl top pods` shows one pod pinned at its 250m CPU limit and three at 1m. The new pods log `0.0 quotes/s`. Throughput and latency are exactly what they were with one replica. The Service, EndpointSlice, and readiness are all fine.
 
 ## The story
 
 Overnight, one `tariff-calc` pod handles the trickle of rate quotes. At midnight on the 1st, the month-end bill run starts: `invoice-renderer` turns every meter's usage into an invoice, calling `tariff-calc` once per line item (time-of-use energy, demand ratchet, riders, taxes).
 
-The platform team did everything right: CPU requests, a CPU limit, an HPA, readiness probes. The HPA fires within 30 seconds and adds three pods. Twenty minutes later the bill run is still crawling, the dashboards say average CPU is 31%, and someone is about to raise `maxReplicas` to 20. It wouldn't help either.
+The platform team did everything right. They set CPU requests, a CPU limit, an HPA, and readiness probes. The HPA fires within 30 seconds and adds three pods. Twenty minutes later the bill run is still crawling, the dashboards say average CPU is 31%, and someone is about to raise `maxReplicas` to 20, which wouldn't help either.
 
 ## The system
 
@@ -67,7 +67,7 @@ tariff-calc-6bb85ddd64-qk6wr        251m         12Mi
 
 `new conns 0`: after startup, the renderer never opens another connection.
 
-One pod, at its limit. The bill run needs more pods. Give it some.
+There's one pod and it's at its limit, so the bill run needs more of them.
 
 ## Break it
 
@@ -76,7 +76,7 @@ kubectl apply -f practice/extreme/x05-sticky-connections/hpa.yaml
 kubectl -n practice-x05 get hpa -w                             # Ctrl-C once REPLICAS = 4 and TARGETS settles
 ```
 
-> No HPA in your cluster, or it shows `<unknown>`? Do it by hand, the result is identical: `kubectl -n practice-x05 scale deploy/tariff-calc --replicas=4`
+> No HPA in your cluster, or it shows `<unknown>`? Scale it by hand instead. The result is identical: `kubectl -n practice-x05 scale deploy/tariff-calc --replicas=4`
 
 ## Investigate
 
@@ -106,7 +106,7 @@ kubectl get --raw /api/v1/namespaces/practice-x05/pods/<pod-name>:8080/proxy/sta
 <details>
 <summary>What you should find</summary>
 
-HPA, 15s apart. Scale-out within 30s, then it settles:
+Here's the HPA over time. It scales out within 30s and then settles:
 
 ```
 NAME          REFERENCE                TARGETS         MINPODS   MAXPODS   REPLICAS   AGE
@@ -147,16 +147,16 @@ tariff-calc-6bb85ddd64-s2nvx        1m           11Mi
 
 (`avg 162ms per quote` on the busy pod is mostly CPU throttling: a quote needs ~15ms of CPU, but 8 of them share a 250m slice.)
 
-**Everything Kubernetes owns is healthy.** Four pods, all Ready, four endpoints in the slice. The HPA did its job.
+**Kubernetes looks healthy.** There are four pods, all Ready, with four endpoints in the slice, and the HPA did its job.
 
-**The work didn't move.** The original pod still has all **8** connections and is at its 250m limit. The three new pods have **0** connections and **0.0 quotes/s**. The client's throughput (~23 quotes/s) and p50 latency (~300ms) are unchanged from one replica.
+**The work didn't move.** The original pod still has all 8 connections and is at its 250m limit. The three new pods have 0 connections and 0.0 quotes/s. The client's throughput (~23 quotes/s) and p50 latency (~300ms) are unchanged from one replica.
 
-**The HPA is satisfied, and it's wrong.** It averages: (125% + 0% + 0% + 0%) / 4 ≈ 31%, under the 40% target. It sees no reason to do anything else. Raising `maxReplicas` to 20 would change nothing, and forcing more replicas would only add more idle pods.
+**The HPA thinks everything is fine.** It works from the average, (125% + 0% + 0% + 0%) / 4 ≈ 31%, which is under the 40% target, so it sees no reason to do anything else. Raising `maxReplicas` to 20 would change nothing, and forcing more replicas would only add more idle pods.
 </details>
 
 ## Why it happens
 
-**A ClusterIP is not a load balancer for requests. It's a load balancer for connections.** kube-proxy (iptables, IPVS, or nftables mode) programs the kernel to rewrite the destination of a *new* TCP connection to a randomly chosen endpoint. conntrack remembers that choice, and every packet on that connection goes to the same pod for as long as the connection lives. Nothing above layer 4 is involved: kube-proxy never sees an HTTP request.
+A ClusterIP balances connections, not requests. kube-proxy (iptables, IPVS, or nftables mode) programs the kernel to rewrite the destination of each new TCP connection to a randomly chosen endpoint. conntrack remembers that choice, and every packet on that connection goes to the same pod for as long as the connection lives. Nothing above layer 4 is involved: kube-proxy never sees an HTTP request.
 
 ```
 connections opened while 1 pod existed:   8  -> all 8 on pod 1
@@ -165,9 +165,9 @@ new connections opened by the client:     0  (keep-alive reuses forever)
 => new pods get 0% of the traffic, forever
 ```
 
-The HPA makes it look worse. Utilization is averaged across pods, so one pod at 125% of its request and three at 0% reads as 31%: "healthy." A pinned pod *inside* a healthy-looking average is the thing to look for.
+The HPA makes this harder to spot. Utilization is averaged across pods, so one pod at 125% of its request and three at 0% reads as a "healthy" 31%. What you're looking for is a pinned pod hiding inside a healthy-looking average.
 
-**Why "it works after a redeploy."** Restart the client (`kubectl -n practice-x05 rollout restart deploy/invoice-renderer`) and its 8 new connections get spread randomly over 4 pods. Problem solved... until the next scale-out, when the new pods are idle again. Random placement isn't even balanced: 8 connections over 4 pods typically lands as something like 4/2/1/1. Measured: after a restart the 8 connections landed **4 / 3 / 1 / 0**, and the pod that got 0 was the *original* one:
+**Why "it works after a redeploy."** Restart the client (`kubectl -n practice-x05 rollout restart deploy/invoice-renderer`) and its 8 new connections get spread randomly over 4 pods. That seems to solve it until the next scale-out, when the new pods sit idle again. Random placement isn't balanced either: 8 connections over 4 pods typically lands as something like 4/2/1/1. When we measured it, the 8 connections landed 4 / 3 / 1 / 0 after a restart, and the pod that got 0 was the original one:
 
 ```
 [pod/tariff-calc-6bb85ddd64-9gswb/calc] ... 27.6 quotes/s | keep-alive conns serving quotes: 4
@@ -177,11 +177,11 @@ The HPA makes it look worse. Utilization is averaged across pods, so one pod at 
 [invoice-renderer] 5s:  74.4 quotes/s p50 101ms p99 251ms | new conns 0 errors 0 | per pod/s: 9gswb 27.2, rl6n8 20.0, s2nvx 27.2
 ```
 
-**Why it's common:** connection pools (JDBC, HTTP clients), gRPC (one HTTP/2 connection carries every request, by design), message-queue consumers, WebSockets, database proxies. Anything long-lived pins traffic to whatever pod existed when the connection opened.
+**Why it's common.** You'll see this with connection pools (JDBC, HTTP clients), gRPC (one HTTP/2 connection carries every request, by design), message-queue consumers, WebSockets, and database proxies. Anything long-lived pins traffic to whatever pod existed when the connection opened.
 
 ## Fix it
 
-**Fix A: retire connections.** Close each connection after N requests so the client keeps re-rolling kube-proxy's dice. Many servers do this from the other side (`Connection: close` after N requests, nginx `keepalive_requests`, Envoy `max_requests_per_connection`, gRPC `MAX_CONNECTION_AGE`).
+**Fix A: retire connections.** Close each connection after N requests so that kube-proxy regularly gets to pick a new pod. Many servers do this from the other side (`Connection: close` after N requests, nginx `keepalive_requests`, Envoy `max_requests_per_connection`, gRPC `MAX_CONNECTION_AGE`).
 
 ```bash
 kubectl -n practice-x05 set env deploy/invoice-renderer MAX_REQUESTS_PER_CONN=50
@@ -199,9 +199,9 @@ tariff-calc-6bb85ddd64-rl6n8        249m         13Mi
 tariff-calc-6bb85ddd64-s2nvx        243m         12Mi
 ```
 
-Every pod is working, throughput is ~3.3× and p50 dropped from ~300ms to ~70-100ms. It's still lumpy (one window shows a pod at 1.4/s): every reconnect is a fresh random pick, so at any instant some pods hold 3 connections and some hold 0. Costs: a TCP (and in real life TLS) handshake every 50 requests.
+Every pod is working now, throughput is up ~3.3×, and p50 dropped from ~300ms to ~70-100ms. It's still lumpy (one window shows a pod at 1.4/s): every reconnect is a fresh random pick, so at any instant some pods hold 3 connections and some hold 0. The cost is a TCP (and in real life TLS) handshake every 50 requests.
 
-**Fix B: more connections than pods.** It helps *at connect time only*: 8 connections opened over 4 pods spread randomly. On its own it does nothing for pods that appear later. That's the "restart" result above. Combine it with A.
+**Fix B: more connections than pods.** This only helps at connect time, when 8 connections opened over 4 pods spread randomly. On its own it does nothing for pods that appear later, as you saw with the "restart" result above, so combine it with A.
 
 **Fix C: client-side load balancing over a headless Service.** `clusterIP: None` makes DNS return every ready pod IP. The client re-resolves every 10s and round-robins requests over one connection per pod. This is what gRPC's `round_robin` policy, Finagle, and most "smart clients" do.
 
@@ -227,9 +227,9 @@ tariff-calc-6bb85ddd64-rl6n8        243m         13Mi
 tariff-calc-6bb85ddd64-s2nvx        241m         12Mi
 ```
 
-Perfectly even, still keep-alive (`new conns 0`), and new pods are picked up on the next re-resolve: raising the HPA's `maxReplicas` to 5 during testing gave the 5th pod its 1/5 share within 10s. (Ignore the `spec.SessionAffinity is ignored for headless services` warning on apply.)
+The load is now even, connections are still kept alive (`new conns 0`), and new pods are picked up on the next re-resolve. Raising the HPA's `maxReplicas` to 5 during testing gave the 5th pod its 1/5 share within 10s. (Ignore the `spec.SessionAffinity is ignored for headless services` warning on apply.)
 
-The catch: the client now owns load balancing. It must re-resolve (DNS TTLs, negative caching), handle pods that vanish mid-request, and respect readiness (headless DNS only lists Ready pods, which helps).
+The catch is that the client is now responsible for load balancing. It must re-resolve (DNS TTLs, negative caching), handle pods that vanish mid-request, and respect readiness (headless DNS only lists Ready pods, which helps).
 
 | | quotes/s (client) | p50 latency | per-pod quotes/s | `kubectl top` (4 pods) | HPA |
 |---|---|---|---|---|---|
@@ -238,16 +238,16 @@ The catch: the client now owns load balancing. It must re-resolve (DNS TTLs, neg
 | A: `MAX_REQUESTS_PER_CONN=50` | ~71-87 | ~70-100ms | 1-27 each, shifting | 152m-249m | 107%/40% |
 | C: headless + client round-robin | ~84-96 | ~60ms | 24 / 24 / 24 / 24 | 229m-243m | 119%/40% |
 
-Now the HPA reads 107-119%/40% and is pinned at `maxReplicas: 4`. *That's the honest number*: the bill run needs more than 4 pods. The broken setup was hiding that.
+Now the HPA reads 107-119%/40% and is pinned at `maxReplicas: 4`. That's an accurate reading. The bill run really does need more than 4 pods, and the broken setup was hiding it.
 
-**The production answer: an L7 proxy.** A service mesh sidecar (Linkerd, Istio/Envoy) or an L7 load balancer terminates the client's connection and balances each **request** (or each HTTP/2 stream) across endpoints, watching endpoints change in real time. For gRPC or any HTTP/2 traffic, this is the standard fix, because one HTTP/2 connection multiplexes every request and Fix A gets expensive. Linkerd does this with zero app changes, which is why "gRPC load balancing" is the most common reason teams adopt a mesh.
+**In production: an L7 proxy.** A service mesh sidecar (Linkerd, Istio/Envoy) or an L7 load balancer terminates the client's connection and balances each request (or each HTTP/2 stream) across endpoints, watching endpoints change in real time. For gRPC or any HTTP/2 traffic, this is the standard fix, because one HTTP/2 connection multiplexes every request and Fix A gets expensive. Linkerd does this with zero app changes, which is why "gRPC load balancing" is the most common reason teams adopt a mesh.
 
 ## Takeaways
 
-- **kube-proxy balances connections, not requests.** Keep-alive + scale-out = new pods get nothing until the client opens new connections.
-- **Look at per-pod numbers, not averages.** `kubectl top pods` and per-pod request rates show it in seconds. HPA utilization and Service-level dashboards average it away.
-- One pod at its CPU limit and its siblings at ~0 is never "uneven load." It's connection pinning, a hash/affinity bug, or a single consumer holding a lock.
-- Restarting the client "fixes" it until the next scale event. That's a clue, not a fix.
+- kube-proxy balances connections, not requests. If clients keep connections alive, pods added by a scale-out get nothing until those clients open new ones.
+- Look at per-pod numbers as well as averages. `kubectl top pods` and per-pod request rates will show this problem in seconds, while HPA utilization and Service-level dashboards average it away.
+- When one pod is at its CPU limit and its siblings are at ~0, don't write it off as "uneven load." It's connection pinning, a hash/affinity bug, or a single consumer holding a lock.
+- Restarting the client only helps until the next scale event, but the fact that it helps at all is a useful clue.
 - Fixes, from least to most infrastructure: max requests/age per connection → headless Service + client-side round-robin → L7 proxy / service mesh. For gRPC, plan for the last two.
 
 ## Clean up

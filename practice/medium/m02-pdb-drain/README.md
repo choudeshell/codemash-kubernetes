@@ -6,15 +6,15 @@
 
 ## The story
 
-Saturday, 2am: the maintenance window for node OS patching. The runbook says "drain, patch, reboot, uncordon," and the drain has been printing the same two lines for 40 minutes. The on-call engineer is about to add `--disable-eviction` to force it through.
+It's 2am on Saturday, in the maintenance window for node OS patching. The runbook says "drain, patch, reboot, uncordon," and the drain has been printing the same two lines for 40 minutes. The on-call engineer is about to add `--disable-eviction` to force it through.
 
-Months ago, after a bad outage, someone gave the meter-ingest gateway a PodDisruptionBudget with `minAvailable: 2`. It has 2 replicas. The budget is technically satisfied: 2 of 2 are up. It's also a promise that Kubernetes will never voluntarily take **any** of them down.
+Months ago, after a bad outage, someone gave the meter-ingest gateway a PodDisruptionBudget with `minAvailable: 2`. The gateway has 2 replicas and both are up, so the budget is satisfied. But it also means Kubernetes can never voluntarily take either of them down.
 
 ## WARNING: read this before you start
 
-This exercise cordons **`k3d-hardparts-agent-0`**, the only node that runs ordinary workloads. While it's cordoned, **no new pod anywhere in your cluster can schedule there.** We drain only this exercise's pods (`--pod-selector=exercise=m02`), and a timeout stops the drain, but **a drain that times out leaves the node cordoned.**
+This exercise cordons `k3d-hardparts-agent-0`, the only node that runs ordinary workloads. While it's cordoned, **no new pod anywhere in your cluster can schedule there.** We only drain this exercise's pods (`--pod-selector=exercise=m02`), and a timeout stops the drain, but a drain that times out still leaves the node cordoned.
 
-**After every drain in this exercise, run:**
+**So after every drain in this exercise, run:**
 
 ```bash
 kubectl uncordon k3d-hardparts-agent-0
@@ -62,7 +62,7 @@ There are pending nodes to be drained:
 error when evicting pods/"meter-ingest-5c79c5dc9b-jpj5s" -n "practice-m02": global timeout reached: 45s
 ```
 
-Without `--timeout`, that loop runs **forever**. And the node stays cordoned after the timeout:
+Without `--timeout`, that loop would run forever. The node also stays cordoned after the timeout:
 
 ```
 NAME                     STATUS                     ROLES           AGE   VERSION
@@ -85,9 +85,9 @@ Status:
     Total:                2
 ```
 
-`drain` doesn't delete pods. It asks the **Eviction API**, and the Eviction API checks every PDB that selects the pod. `Allowed disruptions = current healthy - minAvailable = 2 - 2 = 0`. Every eviction is refused, politely, every 5 seconds, forever.
+`drain` doesn't delete pods directly. It goes through the Eviction API, which checks every PDB that selects the pod. Here `Allowed disruptions = current healthy - minAvailable = 2 - 2 = 0`, so every eviction is refused and `drain` tries again 5 seconds later, indefinitely.
 
-The two objects are each fine on their own. A Deployment with 2 replicas is fine. A PDB with `minAvailable: 2` is fine for a Deployment with 3. Together they make the node impossible to drain.
+Neither object is wrong on its own. A Deployment with 2 replicas is fine, and `minAvailable: 2` is a fine PDB for a Deployment with 3. Put these two together, though, and the node can't be drained.
 </details>
 
 ## Fix it
@@ -120,7 +120,7 @@ pod/meter-ingest-5c79c5dc9b-jpj5s evicted
 node/k3d-hardparts-agent-0 drained
 ```
 
-One refusal is still there, and that's the PDB **working**. It let one pod go, refused the second until the replacement was Ready on another node, then let the second go.
+There's still one refusal, and that's the PDB doing its job. It let one pod go, refused the second until the replacement was Ready on another node, then let the second go.
 
 ```
 NAME                            READY   STATUS    RESTARTS   AGE   IP          NODE
@@ -128,18 +128,18 @@ meter-ingest-5c79c5dc9b-g6vtb   1/1     Running   0          9s    10.42.1.3   k
 meter-ingest-5c79c5dc9b-h8552   1/1     Running   0          4s    10.42.1.4   k3d-hardparts-agent-1
 ```
 
-The replacements landed on agent-1, because the Deployment tolerates the `dedicated=batch` taint for exactly this reason. They **stay** there after you uncordon agent-0. Kubernetes doesn't rebalance running pods.
+The replacements landed on agent-1, because the Deployment tolerates the `dedicated=batch` taint for exactly this reason. They'll stay there after you uncordon agent-0, since Kubernetes doesn't rebalance running pods.
 </details>
 
-> **No room, no drain.** If the replacement pods had nowhere to schedule (no toleration, no spare capacity), even `maxUnavailable: 1` would stall after the first eviction: the evicted pod's replacement sits Pending, so the budget stays used up. A PDB only works if the cluster has somewhere to put the pods.
+> **The replacements need somewhere to go.** If they had nowhere to schedule (no toleration, no spare capacity), even `maxUnavailable: 1` would stall after the first eviction. The evicted pod's replacement would sit Pending, so the budget would stay used up.
 
 ## Takeaways
 
-- `minAvailable` equal to replicas (or `maxUnavailable: 0`) = **zero allowed disruptions**. Node drains, cluster upgrades, and autoscaler scale-downs all block on it.
-- Prefer `maxUnavailable: 1` (or a percentage). It stays correct when replicas change. `minAvailable: 2` silently becomes "never" the day someone scales to 2.
-- PDBs only govern **voluntary** evictions (drain, the Eviction API). They don't protect against node crashes, OOM kills, or `kubectl delete pod`.
-- **A timed-out drain leaves the node cordoned.** Always check `kubectl get nodes` for `SchedulingDisabled` after maintenance, and `uncordon`.
-- `kubectl get pdb -A` with `ALLOWED DISRUPTIONS 0` is a pre-maintenance checklist item. Find them **before** the 2am window.
+- Setting `minAvailable` equal to replicas (or `maxUnavailable: 0`) gives you zero allowed disruptions. Node drains, cluster upgrades, and autoscaler scale-downs will all block on it.
+- Prefer `maxUnavailable: 1` (or a percentage), because it stays correct when the replica count changes. `minAvailable: 2` silently turns into "never" the day someone scales to 2.
+- PDBs only govern voluntary evictions (drain, the Eviction API). They don't protect against node crashes, OOM kills, or `kubectl delete pod`.
+- A timed-out drain leaves the node cordoned. After maintenance, check `kubectl get nodes` for `SchedulingDisabled`, and `uncordon` anything that's left.
+- Before a maintenance window, run `kubectl get pdb -A` and look for `ALLOWED DISRUPTIONS 0`, so you don't find out at 2am.
 
 ## Clean up
 

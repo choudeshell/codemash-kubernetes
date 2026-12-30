@@ -6,7 +6,7 @@
 
 ## The story
 
-The nightly invoice export is supposed to run at **midnight Eastern**, after the last meter reads of the day arrive. It was moved from a Linux box (whose crontab ran on Eastern time) to a CronJob, keeping `0 0 * * *`. Next morning the finance team asks why every invoice is missing the evening's usage. The export ran at **8:00 PM** Eastern, four hours early, and it will run at 7:00 PM once daylight saving time ends.
+The nightly invoice export is supposed to run at **midnight Eastern**, after the last meter reads of the day arrive. It was moved from a Linux box (whose crontab ran on Eastern time) to a CronJob, keeping `0 0 * * *`. The next morning the finance team asks why every invoice is missing the evening's usage. It turns out the export ran at **8:00 PM** Eastern, four hours early, and it will run at 7:00 PM once daylight saving time ends.
 
 ## Break it
 
@@ -15,7 +15,7 @@ kubectl apply -f practice/easy/e16-cronjob-timezone/broken.yaml
 kubectl get cronjob -n practice-e16
 ```
 
-We can't wait for midnight, so run it on demand to see what clock the Job lives in:
+Rather than wait for midnight, run it on demand to see what time the Job thinks it is:
 
 ```bash
 kubectl create job manual-run --from=cronjob/invoice-export -n practice-e16
@@ -32,10 +32,10 @@ kubectl explain cronjob.spec.timeZone
 
 ### Stage 2: watch it happen (about 3 minutes)
 
-`watch-it.yaml` has two CronJobs with the **same** schedule. One has no `timeZone`. The other has `timeZone: "America/New_York"`.
+`watch-it.yaml` has two CronJobs with the same schedule. One has no `timeZone`, and the other has `timeZone: "America/New_York"`.
 
 1. Open `practice/easy/e16-cronjob-timezone/watch-it.yaml`.
-2. Look at your **local** clock. Edit **both** `schedule:` lines to `"MINUTE HOUR * * *"` about 3 minutes from now, in 24-hour time. It's 14:32 → `"35 14 * * *"`.
+2. Look at your **local** clock. Edit **both** `schedule:` lines to `"MINUTE HOUR * * *"` about 3 minutes from now, in 24-hour time. For example, if it's 14:32, use `"35 14 * * *"`.
 3. If you're not in US Eastern time, change `timeZone:` to your IANA zone (`America/Chicago`, `Europe/London`, …). If your local time is currently the same as UTC (London in winter, for example), both will fire and you won't see a difference.
 4. Apply and watch:
 
@@ -59,7 +59,7 @@ invoice-export: container clock says 2026-10-03 02:53:43 UTC
 invoice-export: exporting invoices for meter reads up to now
 ```
 
-This was run at 10:53 PM Eastern on Oct 2. The container thinks it's 02:53 **UTC on Oct 3**. `TIMEZONE <none>` means the schedule is interpreted in the kube-controller-manager's local time zone, which is **UTC** on k3s and every managed Kubernetes service you'll use. `0 0 * * *` = 00:00 UTC = 20:00 EDT (19:00 EST).
+This was run at 10:53 PM Eastern on Oct 2, and the container thinks it's 02:53 **UTC on Oct 3**. `TIMEZONE <none>` means the schedule is interpreted in the kube-controller-manager's local time zone, which is **UTC** on k3s and every managed Kubernetes service you'll use. `0 0 * * *` = 00:00 UTC = 20:00 EDT (19:00 EST).
 
 Stage 2, a minute after the chosen time (scheduled for 22:56 Eastern):
 
@@ -72,7 +72,7 @@ NAME                                STATUS     COMPLETIONS   DURATION   AGE
 job.batch/export-with-tz-29849936   Complete   1/1           3s         3m15s
 ```
 
-Same schedule string, different results. `export-with-tz` fired at 22:56 Eastern. `export-no-tz` didn't fire, because it's waiting for 22:56 **UTC**, which is 6:56 PM Eastern tomorrow. Its `LAST SCHEDULE` stays `<none>` and `describe` shows `Time Zone: <unset>` and `Events: <none>`. A CronJob that "never runs" and has no events is often just waiting for a different clock than yours.
+The schedule string is the same, but the results aren't. `export-with-tz` fired at 22:56 Eastern. `export-no-tz` didn't fire, because it's waiting for 22:56 **UTC**, which is 6:56 PM Eastern tomorrow. Its `LAST SCHEDULE` stays `<none>` and `describe` shows `Time Zone: <unset>` and `Events: <none>`. When a CronJob "never runs" and has no events, it's often just waiting on a different clock than yours.
 
 `LAST SCHEDULE` is relative ("3m15s ago"). For the real time, read the Job's timestamp:
 
@@ -81,7 +81,7 @@ NAME                      CREATED
 export-with-tz-29849936   2026-10-03T02:56:00Z
 ```
 
-The `Z` means UTC. 02:56Z = 22:56 EDT. **Kubernetes timestamps are always UTC.** Convert before you tell someone "it ran at 2:56."
+The `Z` means UTC, so 02:56Z = 22:56 EDT. Kubernetes timestamps are always UTC, so convert before you tell someone "it ran at 2:56."
 
 And the log from the Job that ran on Eastern time:
 
@@ -89,7 +89,7 @@ And the log from the Job that ran on Eastern time:
 export-with-tz ran at 02:56:00 UTC
 ```
 
-**`spec.timeZone` changes when the Job is created. It doesn't change the container's clock.** The container is still UTC. If your app formats "today's date" for a file name, it needs its own `TZ` env var (if the image has zone data) or should work in UTC on purpose.
+**`spec.timeZone` changes when the Job is created, not the container's clock.** The container is still on UTC. If your app formats "today's date" for a file name, it needs its own `TZ` env var (if the image has zone data) or should work in UTC on purpose.
 </details>
 
 ## Fix it
@@ -104,7 +104,7 @@ NAME             SCHEDULE    TIMEZONE           SUSPEND   ACTIVE   LAST SCHEDULE
 invoice-export   0 0 * * *   America/New_York   False     0        <none>          5m45s
 ```
 
-Things that **don't** work, tested on this cluster with `--dry-run=server`:
+These don't work (tested on this cluster with `--dry-run=server`):
 
 ```
 schedule: "CRON_TZ=America/New_York 0 0 * * *"
@@ -114,7 +114,7 @@ timeZone: "Eastern"
 The CronJob "invoice-export" is invalid: spec.timeZone: Invalid value: "Eastern": unknown time zone Eastern
 ```
 
-And one that's accepted but wrong: `timeZone: "EST"` is **valid**. It's a fixed UTC-5 offset with no daylight saving time, so from March to November your "midnight" job runs at 1:00 AM. Use a city-based IANA name like `America/New_York`.
+There's also one that's accepted but wrong. `timeZone: "EST"` is valid, but it's a fixed UTC-5 offset with no daylight saving time, so from March to November your "midnight" job runs at 1:00 AM. Use a city-based IANA name like `America/New_York`.
 
 ## Seen in the wild
 
@@ -122,10 +122,10 @@ Usually it's a crontab moved from a server set to local time, or a schedule writ
 
 ## Takeaways
 
-- A CronJob without `spec.timeZone` runs on the **controller's** clock, which is UTC in practice. Check the `TIMEZONE` column.
-- Set `timeZone:` with an IANA city name (`America/New_York`). DST is handled. Avoid `EST`/`PST` style names.
+- A CronJob without `spec.timeZone` runs on the controller's clock, which is UTC in practice. Check the `TIMEZONE` column.
+- Set `timeZone:` with an IANA city name (`America/New_York`) and DST is handled for you. Avoid `EST`/`PST` style names.
 - Kubernetes timestamps (`creationTimestamp`, `lastScheduleTime`) are UTC (`…Z`).
-- `kubectl create job --from=cronjob/<name>` runs a CronJob's template right now, which is great for testing the Job but says nothing about the schedule.
+- `kubectl create job --from=cronjob/<name>` runs a CronJob's template right now. That's great for testing the Job, but it says nothing about the schedule.
 - `timeZone` affects scheduling only. The container's clock is still UTC.
 
 ## Clean up

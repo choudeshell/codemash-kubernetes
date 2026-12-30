@@ -8,7 +8,7 @@
 
 The invoice-history ledger runs as three replicas that elect a leader and replicate to each other. Each member finds the others at stable DNS names: `ledger-0.ledger-headless`, `ledger-1.ledger-headless`, and so on.
 
-During a "manifest cleanup" sprint, someone noticed two Services for the ledger, `ledger` and `ledger-headless`, decided one was a duplicate, and deleted it. Kubernetes said nothing. Every pod is green. The ledger has had no quorum since Tuesday, and invoices are being written nowhere.
+During a "manifest cleanup" sprint, someone noticed two Services for the ledger, `ledger` and `ledger-headless`, decided one was a duplicate, and deleted it. Kubernetes didn't complain, and every pod is still green. But the ledger has had no quorum since Tuesday, and invoices aren't being written anywhere.
 
 ## Break it
 
@@ -63,7 +63,7 @@ Name:	ledger.practice-m08.svc.cluster.local
 Address: 10.43.135.5
 ```
 
-And the StatefulSet doesn't complain at all:
+The StatefulSet itself doesn't report a problem:
 
 ```
 Events:
@@ -72,14 +72,14 @@ Events:
   Normal  SuccessfulCreate  statefulset-controller  create Pod ledger-1 in StatefulSet ledger successful
 ```
 
-How per-pod DNS works: the StatefulSet sets each pod's `hostname` (`ledger-0`) and `subdomain` (its `serviceName`, here `ledger-headless`). CoreDNS publishes `<hostname>.<subdomain>.<ns>.svc.cluster.local` **only if a Service named `<subdomain>` exists and selects that pod.** No Service, no records. Nothing validates `serviceName`, so a typo or a deleted Service fails silently, and only the application notices.
+Per-pod DNS works like this. The StatefulSet sets each pod's `hostname` (`ledger-0`) and `subdomain` (its `serviceName`, here `ledger-headless`). CoreDNS publishes `<hostname>.<subdomain>.<ns>.svc.cluster.local` only if a Service named `<subdomain>` exists and selects that pod. Without the Service there are no records. Nothing validates `serviceName`, so a typo or a deleted Service fails silently, and only the application notices.
 
-The remaining `ledger` Service gives clients one load-balanced name. That's what clients want, and exactly what peers **don't** want: a peer needs to reach *a specific member*.
+The remaining `ledger` Service gives clients one load-balanced name. That's right for clients but no use to peers, because a peer needs to reach *a specific member*.
 </details>
 
 ## Fix it
 
-Recreate the governing Service, headless:
+Recreate the governing Service as a headless one:
 
 ```bash
 kubectl apply -f practice/medium/m08-statefulset-dns/fixed.yaml
@@ -97,7 +97,7 @@ ledger            ClusterIP   10.43.135.5   <none>        7000/TCP   12s
 ledger-headless   ClusterIP   None          <none>        7000/TCP   0s
 ```
 
-A headless Service name resolves to **every pod IP** instead of one virtual IP:
+A headless Service name resolves to every pod IP instead of one virtual IP:
 
 ```
 Name:	ledger-headless.practice-m08.svc.cluster.local
@@ -114,18 +114,18 @@ peer ledger-1.ledger-headless.practice-m08.svc.cluster.local -> 10.42.0.100 OK
 peer ledger-2.ledger-headless.practice-m08.svc.cluster.local -> 10.42.0.99 OK
 ```
 
-> An `nslookup` for a per-pod name **immediately** after creating the Service can still say `NXDOMAIN` for a few seconds. That's propagation plus CoreDNS negative caching. Wait and retry before deciding the fix didn't work.
+> If you run `nslookup` for a per-pod name right after creating the Service, you can still get `NXDOMAIN` for a few seconds. That's propagation plus CoreDNS negative caching, so wait and retry before deciding the fix didn't work.
 
-> `apply` may print `Warning: spec.SessionAffinity is ignored for headless services`. It's harmless.
+> `apply` may print `Warning: spec.SessionAffinity is ignored for headless services`. You can ignore it.
 </details>
 
 ## Takeaways
 
-- A StatefulSet's `serviceName` must name a Service that **exists**, is **headless** (`clusterIP: None`), and selects the pods. Nothing checks any of that for you.
-- Per-pod DNS is `<pod>.<serviceName>.<ns>.svc.cluster.local`. Clients use a normal Service; peers use the headless one. Most charts ship both for this reason. They aren't duplicates.
-- `spec.serviceName` is immutable, and so is a Service's `clusterIP`. Fixing the wrong one means delete and recreate, so get it right the first time.
-- Use `publishNotReadyAddresses: true` on the peer Service when members must find each other **before** they're Ready (quorum formation).
-- "All green, app broken" means read the **app's** logs. Kubernetes only knows the containers are running.
+- A StatefulSet's `serviceName` has to name a Service that exists, is headless (`clusterIP: None`), and selects the pods. Nothing checks any of that for you.
+- Per-pod DNS is `<pod>.<serviceName>.<ns>.svc.cluster.local`. Clients use a normal Service and peers use the headless one, which is why most charts ship both. They aren't duplicates.
+- `spec.serviceName` is immutable, and so is a Service's `clusterIP`. If either one is wrong you have to delete and recreate, so it's worth getting right the first time.
+- Use `publishNotReadyAddresses: true` on the peer Service when members must find each other before they're Ready (quorum formation).
+- When everything is green but the app is broken, read the app's logs. Kubernetes only knows that the containers are running.
 
 ## Clean up
 

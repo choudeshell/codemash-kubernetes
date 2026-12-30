@@ -2,15 +2,15 @@
 
 **Difficulty:** Extreme · **Time:** ~45 min · **Concepts:** rolling updates, mixed-version windows, wire-format compatibility, silent data corruption, reconciliation, expand/contract (parallel change), tolerant readers, schema versions
 
-> **Signature:** for about one minute, while the release rolls out, errors appear in **old producer pods** (`meter-api v1 ... rejected= 4.8/s`) and **new consumer pods** (`KeyError: 'unit'`). Then the rollout finishes, every pod is green, every log says `errors= 0.0/s`, and the dashboards look normal. But the old consumer pods **silently** read watt-hours as kilowatt-hours during that minute: the reconciliation shows `kWh sent=6,713 billed=900,891` (**+894,000 kWh**, 134x), and **340 meter reads are gone**. The data stays wrong after the rollout ends. Rolling **back** does it again.
+> **Signature:** for about one minute, while the release rolls out, errors appear in old producer pods (`meter-api v1 ... rejected= 4.8/s`) and new consumer pods (`KeyError: 'unit'`). Then the rollout finishes, every pod is green, every log says `errors= 0.0/s`, and the dashboards look normal. But during that minute the old consumer pods silently read watt-hours as kilowatt-hours. The reconciliation shows `kWh sent=6,713 billed=900,891` (+894,000 kWh, 134x), and 340 meter reads are gone. The data stays wrong after the rollout ends, and rolling back does it all again.
 
 ## The story
 
-It's the week before the bill run. The metering team ships "release 2.0": `meter-api` now sends readings as integer watt-hours with an explicit unit, which is more precise and removes float rounding. `usage-aggregator` gets a matching parser. Both changes are in one pull request, reviewed together, tested together in staging (where everything was deployed at once), and released together by one pipeline.
+It's the week before the bill run. The metering team ships "release 2.0": `meter-api` now sends readings as integer watt-hours with an explicit unit, which is more precise and removes float rounding. `usage-aggregator` gets a matching parser. Both changes went into one pull request, were reviewed and tested together in staging (where everything was deployed at once), and are released together by one pipeline.
 
-The rollout takes a minute. A few 400s show up in the deploy channel, then they stop. "Transient, during the rollout."
+The rollout takes a minute. A few 400s show up in the deploy channel and then stop, and they get written off as "transient, during the rollout."
 
-Two weeks later, a commercial customer gets a usage bill for **2,900 kWh in a single 15-minute interval**, an average draw of 11.6 MW. Their meter is rated for 200 kW.
+Two weeks later, a commercial customer gets a usage bill for 2,900 kWh in a single 15-minute interval, an average draw of 11.6 MW. Their meter is rated for 200 kW.
 
 ## The system
 
@@ -25,15 +25,15 @@ Two weeks later, a commercial customer gets a usage bill for **2,900 kWh in a si
   v2 wire format:  {"schema": 2, "meter": "M-0495", "usage": 966, "unit": "Wh"}  usage = Wh
 ```
 
-Both Deployments: 3 replicas, `maxSurge: 1`, `maxUnavailable: 0`, `minReadySeconds: 15`. So a rollout replaces one pod about every 17 seconds, and old and new versions run side by side for about a minute.
+Both Deployments have 3 replicas, `maxSurge: 1`, `maxUnavailable: 0`, and `minReadySeconds: 15`. That means a rollout replaces one pod about every 17 seconds, and old and new versions run side by side for about a minute.
 
 | Knob | Where | Values | Meaning |
 |---|---|---|---|
 | `FORMAT` | meter-api | `v1`, `v2` | Wire format the producer sends. |
 | `PARSER` | usage-aggregator | `v1`, `v2`, `tolerant` | `v1`: usage is kWh. `v2`: requires `unit`, usage is Wh. `tolerant`: looks at `schema` (default 1) and handles both. |
-| `version` label | both | | So you can tell which pod runs what: `kubectl get pods -L version`. |
+| `version` label | both | | Shows which pod runs what: `kubectl get pods -L version`. |
 
-The code that matters:
+These are the parts of the code that matter:
 
 ```python
 # meter-api
@@ -90,8 +90,8 @@ kubectl -n practice-x09 logs -l app=usage-aggregator --prefix --tail=3
 ## Investigate
 
 1. Which pods log errors: old or new, producer or consumer?
-2. Which pods log **no** errors but are doing something wrong?
-3. After the rollout finishes: is anything still broken? How would you know?
+2. Which pods log no errors but are doing something wrong?
+3. After the rollout finishes, is anything still broken? How would you know?
 
 <details>
 <summary>What you should find</summary>
@@ -110,7 +110,7 @@ Captured on the workshop cluster. Release applied at 03:26:49 and the rollout fi
 03:28:30 recon reads sent=5007 billed=4667 missing=340  | kWh sent=8,819 billed=903,001 drift=+10139.2% | last 5s: billed/sent=   1.00x largest-15min-read=3.0kWh
 ```
 
-Within **one second** of the release, a v1 aggregator billed a 2,933 kWh 15-minute read. In about a minute: **+894,000 kWh** billed that no meter sent, and **340 reads** lost. Then `billed/sent` goes back to `1.00x` and stays there. Unless you are watching the **cumulative** numbers, the system looks completely healthy again.
+Within one second of the release, a v1 aggregator billed a 2,933 kWh 15-minute read. Over about a minute, +894,000 kWh were billed that no meter sent, and 340 reads were lost. Then `billed/sent` goes back to `1.00x` and stays there, so unless you're watching the cumulative numbers, the system looks completely healthy again.
 
 **Pods during the rollout** (a second run, same release):
 
@@ -128,32 +128,32 @@ Within **one second** of the release, a v1 aggregator billed a 2,933 kWh 15-minu
 |---|---|---|
 | v1 → v1 | correct | |
 | v2 → v2 | correct | |
-| v1 → **v2** | `KeyError: 'unit'`, `400`, the read is **dropped** | yes, briefly: errors in new consumers, `rejected` in old producers |
-| v2 → **v1** | `966` Wh is read as **966 kWh**, billed 1000x | **no**: zero errors anywhere |
+| v1 → **v2** | `KeyError: 'unit'`, `400`, the read is dropped | yes, briefly: errors in new consumers, `rejected` in old producers |
+| v2 → **v1** | `966` Wh is read as **966 kWh**, billed 1000x | no, there are zero errors anywhere |
 
-**After the rollout:** every pod is v2, all logs show `errors= 0.0/s`. The 340 dropped reads and 894,000 phantom kWh are in the customers' bills.
+**After the rollout,** every pod is v2 and all the logs show `errors= 0.0/s`. The 340 dropped reads and 894,000 phantom kWh are in the customers' bills.
 
-**Bonus: roll back.** "Something went wrong during the release, let's roll back to v1" (`kubectl apply -f app.yaml`). That's another mixed-version minute, with the roles reversed. Measured: **+494,000 kWh** more and **+573** more lost reads (totals went from `missing=262 billed=919,453` to `missing=835 billed=1,413,451`).
+**Rolling back makes it worse.** If you decide something went wrong and go back to v1 (`kubectl apply -f app.yaml`), you get another mixed-version minute with the roles reversed. When we measured it, that added +494,000 kWh and +573 lost reads (totals went from `missing=262 billed=919,453` to `missing=835 billed=1,413,451`).
 </details>
 
 ## Why it happens
 
-A rolling update guarantees that, for a while, **old and new versions run at the same time**. With a load-balanced Service between them, every combination of producer version and consumer version talks to every other. Shipping both sides "together" doesn't help: Kubernetes rolls each Deployment on its own schedule, pod by pod, and doesn't coordinate them.
+During a rolling update, old and new versions run at the same time for a while. With a load-balanced Service between them, every combination of producer version and consumer version talks to every other. Shipping both sides "together" doesn't help, because Kubernetes rolls each Deployment on its own schedule, pod by pod, and doesn't coordinate them.
 
-So **every release must be compatible with the previous release, in both directions**, for as long as the rollout (or a rollback) takes:
+So every release has to be compatible with the previous one, in both directions, for as long as the rollout (or a rollback) takes:
 
-- **New consumer, old message** (backward compatibility): v2 aggregator requires `unit` and gets a v1 message. It fails loudly. This is the **lucky** failure.
-- **Old consumer, new message** (forward compatibility): the v1 aggregator doesn't know about `unit` or `schema`. It ignores them, which most JSON parsers do by default, and reads `usage` as kWh. **Changing the meaning of an existing field** is the most dangerous kind of change, because an old reader can't tell anything changed.
+- **New consumer, old message** (backward compatibility): the v2 aggregator requires `unit` and gets a v1 message, so it fails with an error. This is the better of the two failures, because you can see it.
+- **Old consumer, new message** (forward compatibility): the v1 aggregator doesn't know about `unit` or `schema`, so it ignores them, as most JSON parsers do by default, and reads `usage` as kWh. Changing the meaning of an existing field is the most dangerous kind of change, because an old reader can't tell that anything changed.
 
-And it hides well:
+It's also hard to notice:
 
 - Errors only show up during a ~1 minute window and only in some pods (the old ones are deleted afterwards, along with their logs).
-- The corruption produces **no errors at all**.
-- After the rollout, every per-pod and per-rate metric is normal. Only a **cumulative reconciliation** against an independent source of truth shows it.
+- The corruption produces no errors at all.
+- After the rollout, every per-pod and per-rate metric is normal. Only a cumulative reconciliation against an independent source of truth shows it.
 
 ## Fix it: expand, migrate, contract
 
-Start over at v1 (the store's totals are already corrupted):
+The store's totals are already corrupted, so start over at v1:
 
 ```bash
 kubectl delete namespace practice-x09
@@ -161,7 +161,7 @@ kubectl apply -f practice/extreme/x09-rolling-schema/app.yaml
 kubectl -n practice-x09 rollout status deploy/meter-api
 ```
 
-Then release in three separate steps. **Each step must finish before the next starts.**
+Then release in three separate steps, and let each one finish before you start the next.
 
 ```bash
 # 1. EXPAND: a consumer that reads BOTH formats. Producers are still v1, so nothing changes yet.
@@ -187,7 +187,7 @@ kubectl -n practice-x09 rollout status deploy/usage-aggregator
 <details>
 <summary>What you should find</summary>
 
-Three rollouts, about 3 minutes of mixed versions in total (03:33:24 to 03:36:36), and:
+This took three rollouts, with about 3 minutes of mixed versions in total (03:33:24 to 03:36:36):
 
 ```
 03:33:27 recon reads sent=1303 billed=1303 missing=0    | kWh sent=2,275 billed=2,281 drift=+0.3% | ... largest-15min-read=3.0kWh   <- step 1 starts
@@ -217,13 +217,13 @@ Your numbers will vary with your laptop and the exact rollout timing.
 
 ## Takeaways
 
-- **A rolling update is a distributed-systems event.** Old and new versions **will** talk to each other. Plan for every pairing, in both directions, including rollbacks.
-- **Never change the meaning of an existing field.** Add a new field (`usage_wh`), or bump an explicit version (`schema: 2`) that old readers are coded to reject, never silently reinterpret.
-- **Version your messages from day one.** A version field is only useful if the **first** version of the consumer already checks it. Here, v1 consumers predate `schema` and ignore it.
-- **Expand / contract.** Deploy readers that accept old and new first, then writers that emit new, then (much later) remove the old. Each step is a separate release that can be safely rolled back to the one before.
-- **Loud failures are the lucky ones.** The `KeyError`s dropped 340 reads. The silent misreads billed 894,000 kWh that didn't exist. Add sanity checks at the boundary (a 2,900 kWh 15-minute read for a 200 kW meter should be rejected).
-- **Reconcile against an independent source.** Rates and error counts all looked normal after a minute. Only cumulative totals (sent vs billed) showed the damage.
-- **"Transient errors during the rollout" are never just transient.** Find out what happened to those requests.
+- **Old and new versions will talk to each other during a rolling update.** Plan for every pairing, in both directions, including rollbacks.
+- **Never change the meaning of an existing field.** Add a new field (`usage_wh`), or bump an explicit version (`schema: 2`) that old readers are coded to reject rather than silently reinterpret.
+- **Version your messages from day one.** A version field is only useful if the first version of the consumer already checks it. Here, v1 consumers predate `schema` and ignore it.
+- **Use expand / contract.** Deploy readers that accept old and new first, then writers that emit new, then (much later) remove the old. Each step is a separate release that can be safely rolled back to the one before.
+- **The silent failures did more damage than the loud ones.** The `KeyError`s dropped 340 reads, while the silent misreads billed 894,000 kWh that didn't exist. Add sanity checks at the boundary (a 2,900 kWh 15-minute read for a 200 kW meter should be rejected).
+- **Reconcile against an independent source.** Rates and error counts all looked normal after a minute. It took cumulative totals (sent vs billed) to show the damage.
+- **Don't write off errors as transient because they happened during a rollout.** Find out what happened to those requests.
 
 ## Seen in the wild
 

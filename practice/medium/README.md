@@ -1,10 +1,10 @@
 # Medium Exercises
 
-In the main breaks, one `describe` usually gets you to the answer. In these exercises the cause is spread across **two objects**, or hides in a setting that came from somewhere else: a policy in the namespace, a default injected at admission, a quota shared with another team, or two settings that are each fine on their own.
+In the main labs, one `describe` usually gets you to the answer. These exercises take a bit more digging, because the cause is split across two objects or comes from a setting you wouldn't think to check: a policy in the namespace, a default injected at admission, a quota shared with another team, or two settings that are each fine on their own.
 
-M01 (NetworkPolicy default-deny) and M05 (CPU throttling) graduated to the main workshop as [Lab 07](../../labs/07-network-policy/) and [Lab 08](../../labs/08-cpu-throttle/).
+M01 (NetworkPolicy default-deny) and M05 (CPU throttling) are now part of the main workshop as [Lab 07](../../labs/07-network-policy/) and [Lab 08](../../labs/08-cpu-throttle/).
 
-Every exercise was run on the workshop cluster (k3d, k8s 1.34), and the output under "What you should find" is real. Pod names, IPs, and timestamps will differ on your cluster.
+Every exercise was run on the workshop cluster (k3d, k8s 1.34), and the output under "What you should find" is copied from those runs. Pod names, IPs, and timestamps will differ on your cluster.
 
 | ID | Exercise | Signature | Concepts |
 |---|---|---|---|
@@ -27,17 +27,17 @@ Every exercise was run on the workshop cluster (k3d, k8s 1.34), and the output u
 | [M19](m19-volume-node-affinity/) | The Data Stayed Behind | Pending: `didn't match PersistentVolume's node affinity` after a nodeSelector/toleration change | PV nodeAffinity, local-path, WaitForFirstConsumer |
 | [M20](m20-service-link-env/) | Kubernetes Set My Environment Variable | `invalid literal for int(): 'tcp://10.43.x.x:80'` from an env var nobody set | Service env vars, enableServiceLinks, env collisions |
 
-## How to run a exercise
+## How to run an exercise
 
-1. **Pick one and read only the top of its README**: the Signature and The story. Don't open the `<details>` blocks yet.
-2. **Break it.** Every exercise has its own namespace, `practice-mNN`, created by `broken.yaml`. Run the commands from the repo root.
-3. **Investigate before you peek.** Run the listed commands in order, and say out loud (or write down) what each one tells you and what it rules out. All commands are plain `kubectl` and work the same in bash, zsh, and PowerShell.
-4. **Open "What you should find"** and compare. If your output differs, work out why. That's usually the best part.
-5. **Fix it** with `fixed.yaml`. Some exercises need an extra step (delete stuck Jobs, scale to 0 first, uncordon a node). The README says when.
-6. **Clean up**: `kubectl delete namespace practice-mNN`.
+1. **Pick one and read only the top of its README**, meaning the Signature and The story. Leave the `<details>` blocks closed for now.
+2. **Break it.** `broken.yaml` creates a separate namespace for each exercise, `practice-mNN`. Run the commands from the repo root.
+3. **Investigate before you peek.** Run the listed commands in order, and say or write down what each one tells you and what it rules out. All the commands are plain `kubectl` and work the same in bash, zsh, and PowerShell.
+4. **Open "What you should find"** and compare. If your output is different, try to work out why. That's often where you learn the most.
+5. **Fix it** with `fixed.yaml`. Some exercises need an extra step, like deleting stuck Jobs, scaling to 0 first, or uncordoning a node. The README tells you when.
+6. **Clean up** with `kubectl delete namespace practice-mNN`.
 
-Some exercises involve waiting: M10 needs about 4 minutes for the CronJob to pile up. Use the wait to read ahead in the README's Takeaways.
+Some exercises involve waiting. M10, for example, needs about 4 minutes for the CronJob to pile up, which is a good time to read ahead in the README's Takeaways.
 
 > **M02 cordons your only general-purpose worker node.** Follow its instructions exactly, and run `kubectl uncordon k3d-hardparts-agent-0` after every drain attempt. If pods across the cluster suddenly go Pending, check `kubectl get nodes` for `SchedulingDisabled` first.
 
-> **Stuck?** Every exercise's Investigate section is ordered from "look at the symptom" to "find the cause." If you're lost, go back to the first command and read its output again, slowly. The answer is usually already on screen.
+> **Stuck?** The commands in each Investigate section start with the symptom and work toward the cause. If you're lost, go back to the first one and read its output again, slowly. The answer is usually already on your screen.

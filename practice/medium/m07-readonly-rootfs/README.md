@@ -6,9 +6,9 @@
 
 ## The story
 
-A security audit flagged the invoice renderer: it runs as root with a writable filesystem. The fix PR was small and correct-looking: `runAsNonRoot`, a numeric UID, `readOnlyRootFilesystem: true`, drop all capabilities. CI passed, because CI doesn't run the container.
+A security audit flagged the invoice renderer because it runs as root with a writable filesystem. The fix PR was small and looked right: `runAsNonRoot`, a numeric UID, `readOnlyRootFilesystem: true`, drop all capabilities. CI passed, because CI doesn't run the container.
 
-In the cluster, the renderer crash-loops before it renders a single invoice. A teammate's first instinct is to revert the PR. The second instinct is to flip `readOnlyRootFilesystem` back to `false`, which doesn't work either.
+In the cluster, the renderer crash-loops before it renders a single invoice. A teammate's first instinct is to revert the PR. The next idea is to flip `readOnlyRootFilesystem` back to `false`, which doesn't work either.
 
 ## Break it
 
@@ -36,7 +36,7 @@ kubectl -n practice-m07 get deploy invoice-renderer -o jsonpath='{.spec.template
       Exit Code:    1
 ```
 
-Exit code **1**, not 137. The app ran and gave up on its own. So the answer is in its logs:
+The exit code is 1, not 137. The app ran and gave up on its own, so the answer is in its logs:
 
 ```
 invoice-renderer starting as uid 10001
@@ -52,7 +52,7 @@ OSError: [Errno 30] Read-only file system: '/var/cache/invoices'
 {"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true}
 ```
 
-With `readOnlyRootFilesystem: true`, **every path that isn't a volume mount is read-only**. The only mount is `/app` (a ConfigMap, which is read-only too). The app writes to `/var/cache/invoices` at startup and to `/tmp` for every batch.
+With `readOnlyRootFilesystem: true`, every path that isn't a volume mount is read-only. The only mount is `/app` (a ConfigMap, which is read-only too). The app writes to `/var/cache/invoices` at startup and to `/tmp` for every batch.
 </details>
 
 ## Try the tempting fix
@@ -73,18 +73,18 @@ kubectl -n practice-m07 logs -l app=invoice-renderer --tail=6
 PermissionError: [Errno 13] Permission denied: '/var/cache/invoices'
 ```
 
-The filesystem is writable now, but the app runs as UID 10001, and the image's directories belong to root:
+The filesystem is writable now, but the app runs as UID 10001 and the image's directories belong to root:
 
 ```
 drwxr-xr-x    1 root     root          4096 Oct  3 02:15 /var/cache
 ```
 
-Two settings, two different errors, the same root cause: **the app needs somewhere it's allowed to write.** `Read-only file system` = the mount is read-only. `Permission denied` = the mount is writable but your user isn't allowed. That's file ownership.
+The two settings give two different errors, but the root cause is the same: the app needs somewhere it's allowed to write. `Read-only file system` means the mount is read-only. `Permission denied` means the mount is writable but your user isn't allowed to write there, which is a file ownership problem.
 </details>
 
 ## Fix it
 
-Keep **all** the hardening. Mount `emptyDir` volumes exactly where the app writes, and set `fsGroup` so mounted volumes are group-writable by the pod's group.
+Keep all the hardening. Mount `emptyDir` volumes exactly where the app writes, and set `fsGroup` so mounted volumes are group-writable by the pod's group.
 
 ```bash
 kubectl apply -f practice/medium/m07-readonly-rootfs/fixed.yaml
@@ -109,16 +109,16 @@ drwxrwsrwx    2 root     10001         4096 Oct  3 02:15 /tmp
 drwxrwsrwx    2 root     10001         4096 Oct  3 02:15 /var/cache/invoices
 ```
 
-The root filesystem is still read-only. Only the two paths the app needs are writable, and they're group-owned by `10001` (that's `fsGroup` at work; the `s` bit makes new files inherit the group).
+The root filesystem is still read-only. Only the two paths the app needs are writable, and they're group-owned by `10001`. That comes from `fsGroup`, and the `s` bit makes new files inherit the group.
 </details>
 
 ## Takeaways
 
-- **Exit code 1 + CrashLoopBackOff = the app quit on its own.** Read `logs --previous`; the answer is almost always the last line.
-- `readOnlyRootFilesystem: true` is worth keeping. Pair it with `emptyDir` mounts for the specific paths the app writes (`/tmp`, caches, pid files). Find those paths by running the app and reading the errors, exactly like this exercise.
-- `Read-only file system` (EROFS) and `Permission denied` (EACCES) are different problems: one is the mount, the other is ownership. Non-root + root-owned image dirs = EACCES.
-- `runAsNonRoot: true` with an image whose default user is root fails at **create** time (`CreateContainerConfigError: container has runAsNonRoot and image will run as root`). That's why `broken.yaml` sets a numeric `runAsUser`.
-- `fsGroup` makes volumes writable for the pod's group. emptyDir happens to be world-writable, but PVCs usually aren't, so set it as a habit.
+- Exit code 1 with CrashLoopBackOff means the app quit on its own. Read `logs --previous`; the answer is almost always the last line.
+- `readOnlyRootFilesystem: true` is worth keeping. Pair it with `emptyDir` mounts for the specific paths the app writes (`/tmp`, caches, pid files). You can find those paths the way you did here, by running the app and reading the errors.
+- `Read-only file system` (EROFS) is about the mount, and `Permission denied` (EACCES) is about ownership. A non-root user with root-owned image directories gets EACCES.
+- `runAsNonRoot: true` with an image whose default user is root fails at create time (`CreateContainerConfigError: container has runAsNonRoot and image will run as root`). That's why `broken.yaml` sets a numeric `runAsUser`.
+- `fsGroup` makes volumes writable for the pod's group. emptyDir happens to be world-writable, but PVCs usually aren't, so it's a good habit to set it.
 
 ## Clean up
 

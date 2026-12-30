@@ -6,7 +6,7 @@
 
 ## The story
 
-The rate engine (it prices interval meter data against utility tariffs) has been running in docker-compose on a VM. A developer converts the compose file to a Deployment by hand: `PORT: 8080` and `ENABLE_TOU_RATES: true` move straight into the container's `env:` list. The CI pipeline's `kubectl apply --dry-run=client` step passes. The real deploy fails.
+The rate engine (it prices interval meter data against utility tariffs) has been running in docker-compose on a VM. A developer converts the compose file to a Deployment by hand, and `PORT: 8080` and `ENABLE_TOU_RATES: true` move straight into the container's `env:` list. The CI pipeline's `kubectl apply --dry-run=client` step passes, and then the real deploy fails.
 
 ## Break it
 
@@ -23,7 +23,7 @@ kubectl apply -f practice/easy/e11-unquoted-env-value/broken.yaml --dry-run=serv
 kubectl explain deployment.spec.template.spec.containers.env.value                 # what type does the API want?
 ```
 
-Read the error **from right to left**: what type was expected, which field, what it got.
+It's easiest to read the error from right to left: what type was expected, which field, and what it got.
 
 <details>
 <summary>What you should find</summary>
@@ -37,7 +37,7 @@ Error from server (BadRequest): error when creating "practice/easy/e11-unquoted-
 No resources found in practice-e11 namespace.
 ```
 
-Decoded:
+Here's what each part means:
 
 | Part of the error | Means |
 |---|---|
@@ -46,11 +46,11 @@ Decoded:
 | `EnvVar.spec.template.spec.containers.env.value` | the field path: an `env[].value` |
 | `of type string` | the API only accepts strings there |
 
-YAML guessed the types. `8080` is a number and `true` is a boolean. `EnvVar.value` is always a string (`kubectl explain` says `value <string>`), because environment variables are strings to the operating system.
+YAML guessed the types, so `8080` is a number and `true` is a boolean. `EnvVar.value` is always a string (`kubectl explain` says `value <string>`), because environment variables are strings to the operating system.
 
-Notice the Namespace **was** created and the Deployment was not. `kubectl apply -f` sends each object separately, so a multi-document file can partly succeed.
+Notice that the Namespace was created and the Deployment was not. `kubectl apply -f` sends each object separately, so a multi-document file can partly succeed.
 
-Only the **first** error is reported. Quote `8080` and apply again, and you get the second one:
+Only the first error is reported. If you quote `8080` and apply again, you get the second one:
 
 ```
 … json: cannot unmarshal bool into Go struct field EnvVar.spec.template.spec.containers.env.value of type string
@@ -63,9 +63,9 @@ namespace/practice-e11 unchanged (dry run)
 deployment.apps/rate-engine created (dry run)
 ```
 
-Client dry-run only checks that the YAML parses and has a `kind`. `--dry-run=server` runs the real decoding, validation and admission, and then throws the result away. It prints the same `BadRequest` as the real apply. **If your CI validates manifests, use `--dry-run=server`.**
+Client dry-run only checks that the YAML parses and has a `kind`. `--dry-run=server` runs the real decoding, validation and admission, then throws the result away, so it prints the same `BadRequest` as the real apply. If your CI validates manifests, use `--dry-run=server`.
 
-Want every type error at once, with clean paths? Server-side apply reports them all:
+If you want every type error at once, with clean paths, server-side apply reports them all:
 
 ```bash
 kubectl apply --server-side --dry-run=server -f practice/easy/e11-unquoted-env-value/broken.yaml
@@ -109,19 +109,19 @@ namespace/practice-e11 unchanged
 The request is invalid: patch: Invalid value: "map[metadata:map[annotations:map[kubectl.kubernetes.io/last-applied-configuration:{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\", … \"env\":[{\"name\":\"PORT\",\"value\":8080},{\"name\":\"ENABLE_TOU_RATES\",\"value\":true}] … ]] spec:map[template:map[spec:map[]]]]": cannot convert int64 to string
 ```
 
-When the object already exists, `apply` sends a **patch** instead of a create, and the error comes from the patch code. Skip the `map[…]` dump and read the **last few words**: `cannot convert int64 to string`. Then search the dump for an unquoted value (`"value":8080`).
+When the object already exists, `apply` sends a **patch** instead of a create, and the error comes from the patch code. Skip the `map[…]` dump and read the last few words: `cannot convert int64 to string`. Then search the dump for an unquoted value (`"value":8080`).
 
-The running pod is untouched. A rejected apply changes nothing, so the old version keeps running. Your deploy "failed" but production is fine. That's a good failure.
+The running pod is untouched. A rejected apply changes nothing, so the old version keeps running and production is fine even though the deploy failed.
 
-Other YAML values that are not the strings you think (tested with `--dry-run=server` against the existing Deployment):
+Some other YAML values that don't come out as the string you typed (tested with `--dry-run=server` against the existing Deployment):
 
 | You wrote | YAML read it as | What the app would have seen if it got through |
 |---|---|---|
 | `value: yes` / `value: on` | boolean `true` | `true`, not `yes` |
-| `value: 1.10` | number `1.1` | `1.1`. Version strings lose their trailing zero |
+| `value: 1.10` | number `1.1` | `1.1`, because version strings lose their trailing zero |
 | `value: 0755` | octal number `493` | `493` |
 
-All of them are rejected here because `value` must be a string. The habit to build is simply: **quote every env value.**
+All of them are rejected here because `value` must be a string. The simple habit is to quote every env value.
 </details>
 
 ## Seen in the wild
@@ -130,11 +130,11 @@ This usually shows up when a docker-compose file, a `.env` file, or a Helm `valu
 
 ## Takeaways
 
-- `env[].value` is **always a string**. Quote numbers, booleans and anything that looks like one.
-- `Error from server (BadRequest) … cannot unmarshal X into Go struct field … of type Y`: X is what you wrote, Y is what the API wants, and the middle is the field path.
-- An update gives an uglier message (`patch: Invalid value: "map[…]": cannot convert int64 to string`). Read the end of it.
-- `--dry-run=client` doesn't validate against the API. `--dry-run=server` does. `kubectl explain <path>` shows the expected type.
-- A rejected apply leaves the running version alone. A multi-object file can still be half-applied.
+- `env[].value` is always a string. Quote numbers, booleans and anything that looks like one.
+- In `Error from server (BadRequest) … cannot unmarshal X into Go struct field … of type Y`, X is what you wrote, Y is what the API wants, and the middle is the field path.
+- You get an uglier message on an update (`patch: Invalid value: "map[…]": cannot convert int64 to string`). Read the end of it.
+- `--dry-run=client` doesn't validate against the API, but `--dry-run=server` does. `kubectl explain <path>` shows the expected type.
+- A rejected apply leaves the running version alone, though a multi-object file can still be half-applied.
 
 ## Clean up
 

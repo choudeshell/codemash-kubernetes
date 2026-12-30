@@ -6,7 +6,7 @@
 
 ## The story
 
-The interval-data ingest service receives 15-minute meter reads from the utilities' AMI head-end systems. It had no health checks, so a reviewer asked for some. The developer copied the probes from the customer portal team's manifest, `curl -fsS http://localhost:…/healthz`, which work fine there. Since the deploy, the ingest pod has never been Ready and restarts every 20 seconds. Meter reads are piling up upstream.
+The interval-data ingest service receives 15-minute meter reads from the utilities' AMI head-end systems. It had no health checks, so a reviewer asked for some. The developer copied the probes from the customer portal team's manifest, `curl -fsS http://localhost:…/healthz`, which work fine there. Since the deploy, the ingest pod has never been Ready and restarts every 20 seconds, and meter reads are piling up upstream.
 
 ## Break it
 
@@ -51,7 +51,7 @@ Events:
 interval-ingest listening on 0.0.0.0:8080
 ```
 
-No error from the app. It was killed from outside (exit **137** = SIGKILL; see Lab 02).
+The app didn't log an error, because it was killed from outside (exit **137** = SIGKILL; see Lab 02).
 
 Running the probe yourself gives the same error the readiness probe got:
 
@@ -65,21 +65,21 @@ and checking with a tool the image does have shows the app is fine:
 ok
 ```
 
-**`exec` probes run inside your container, with your container's binaries.** `python:3.12-alpine` has `sh` and busybox `wget` but no `curl`. The portal team's image (podinfo) happens to ship curl, so the same probe works there.
+**`exec` probes run inside your container, with your container's binaries.** `python:3.12-alpine` has `sh` and busybox `wget` but no `curl`. The portal team's image (podinfo) happens to ship curl, which is why the same probe works there.
 
-The two probes broke **in two different ways**, and the difference matters:
+The two probes broke in different ways, and the difference matters:
 
 | Probe | Command | Event | Effect |
 |---|---|---|---|
 | readiness | `["curl", …]` | `Readiness probe **errored** and resulted in unknown state` | The runtime couldn't start `curl` at all. The result is "unknown," so the pod never becomes Ready |
 | liveness | `["sh", "-c", "curl … \|\| exit 1"]` | `Liveness probe **failed**: sh: curl: not found` | `sh` started fine, then exited non-zero (127). That's a real failure, so after 3 the kubelet kills the container |
 
-We tested the readiness form on liveness too: with a bare `["curl", …]` liveness probe, the kubelet logged "errored … unknown state" every 5 seconds for over 3 minutes and **never restarted the pod**. It just sat at `0/1 Running`, 0 restarts. So depending on how the command is written, a missing binary gives you either a restart loop or a pod that's silently never Ready. Either way, the Service gets no endpoints.
+We tested the readiness form on liveness too. With a bare `["curl", …]` liveness probe, the kubelet logged "errored … unknown state" every 5 seconds for over 3 minutes and **never restarted the pod**. It just sat at `0/1 Running`, 0 restarts. So depending on how the command is written, a missing binary gives you either a restart loop or a pod that's silently never Ready. In both cases the Service gets no endpoints.
 </details>
 
 ## Fix it
 
-Use `httpGet` probes. **The kubelet makes the HTTP request itself**, so nothing has to exist inside the image:
+Use `httpGet` probes. The kubelet makes the HTTP request itself, so nothing has to exist inside the image:
 
 ```bash
 kubectl apply -f practice/easy/e20-probe-missing-binary/fixed.yaml
@@ -103,15 +103,15 @@ If you really need an `exec` probe (for example, a check that isn't HTTP), use s
 
 ## Seen in the wild
 
-Probes get copied between services the same way Dockerfiles do, and `curl` is the most common hidden dependency. It's in many full Debian/Ubuntu-based images but missing from Alpine, distroless and "slim" images. The classic version of this outage happens **later**: an image is slimmed down or switched to a distroless base to fix security findings, curl disappears, and every pod starts failing its exec probe on the next deploy. Nothing about the app changed.
+Probes get copied between services the same way Dockerfiles do, and `curl` is the most common hidden dependency. It's in many full Debian/Ubuntu-based images but missing from Alpine, distroless and "slim" images. This outage often happens later on: an image is slimmed down or switched to a distroless base to fix security findings, curl disappears, and every pod starts failing its exec probe on the next deploy, even though nothing about the app changed.
 
 ## Takeaways
 
-- **`exec` probes depend on what's inside the image.** Prefer `httpGet` / `tcpSocket` / `grpc` probes, which the kubelet runs itself.
-- `probe errored … unknown state` = the command couldn't even start. `probe failed` = it ran and returned non-zero (or a bad HTTP status). Only real failures count toward `failureThreshold`.
+- `exec` probes depend on what's inside the image. Prefer `httpGet` / `tcpSocket` / `grpc` probes, which the kubelet runs itself.
+- `probe errored … unknown state` means the command couldn't even start. `probe failed` means it ran and returned non-zero (or a bad HTTP status). Only real failures count toward `failureThreshold`.
 - `executable file not found in $PATH` in a probe event means the same thing as in E02: that binary isn't in this image.
 - Run the probe command yourself with `kubectl exec` before trusting it.
-- Slimming an image can break probes even though the app code didn't change.
+- Slimming down an image can break probes even though the app code didn't change.
 
 ## Clean up
 

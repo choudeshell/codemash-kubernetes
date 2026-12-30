@@ -6,9 +6,9 @@
 
 ## The story
 
-usage-api serves the month-end bill run, so it has an HPA: 2 to 6 replicas at 50% CPU. It's deployed by a GitOps tool that re-applies the repo every few minutes, which is the whole point of GitOps: the cluster should match git.
+usage-api serves the month-end bill run, so it has an HPA: 2 to 6 replicas at 50% CPU. It's deployed by a GitOps tool that re-applies the repo every few minutes, so that the cluster always matches git.
 
-Git says `replicas: 2`. The HPA says 6. Every sync, the CD tool "fixes the drift" by snapping usage-api back to 2 pods in the middle of the bill run. The HPA notices, scales back up, and the new pods start cold. The latency graph has a sawtooth with a period that exactly matches the sync interval. Nobody looks at the sync interval.
+Git says `replicas: 2`, and the HPA says 6. On every sync, the CD tool "fixes the drift" by snapping usage-api back to 2 pods in the middle of the bill run. The HPA notices and scales back up, and the new pods start cold. The latency graph has a sawtooth whose period exactly matches the sync interval, but nobody has made that connection yet.
 
 ## Break it
 
@@ -19,14 +19,14 @@ kubectl apply -f practice/medium/m18-hpa-vs-gitops-replicas/load.yaml
 kubectl -n practice-m18 get hpa -w            # wait for REPLICAS 6 (about a minute), Ctrl-C
 ```
 
-Now be the CD tool. Apply the manifest again, as a sync would:
+Now play the part of the CD tool and apply the manifest again, as a sync would:
 
 ```bash
 kubectl apply -f practice/medium/m18-hpa-vs-gitops-replicas/broken.yaml
 kubectl -n practice-m18 get hpa,deploy
 ```
 
-Optional: run a "sync every 60s" loop in a second terminal and watch the sawtooth (Ctrl-C to stop):
+Optionally, run a "sync every 60s" loop in a second terminal and watch the sawtooth (Ctrl-C to stop):
 
 ```bash
 while true; do kubectl apply -f practice/medium/m18-hpa-vs-gitops-replicas/broken.yaml; sleep 60; done
@@ -49,7 +49,7 @@ kubectl -n practice-m18 get deploy usage-api -o jsonpath='{.metadata.annotations
 <details>
 <summary>What you should find</summary>
 
-HPA ramping up under load:
+The HPA ramping up under load:
 
 ```
 cpu: 187%/50%   2     6     2     36s
@@ -67,14 +67,14 @@ NAME                        READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/usage-api   2/2     2            2           2m13s
 ```
 
-The HPA still believes 6. The Deployment has 2. Ten and twenty seconds later:
+The HPA still reports 6, but the Deployment has 2. Ten and twenty seconds later:
 
 ```
 usage-api   4/4   4     4     2m23s
 usage-api   6/6   6     6     2m33s
 ```
 
-The Deployment's events tell the story in order:
+The Deployment's events show what happened, in order:
 
 ```
 61s   Normal   ScalingReplicaSet   deployment/usage-api   Scaled down replica set usage-api-5b847c84c8 from 6 to 2
@@ -82,16 +82,16 @@ The Deployment's events tell the story in order:
 43s   Normal   ScalingReplicaSet   deployment/usage-api   Scaled up replica set usage-api-5b847c84c8 from 4 to 6
 ```
 
-The HPA only logs its own decisions (`New size: 4`, `New size: 6`, now `(x2 over …)`); the scale-down to 2 came from someone else. The `last-applied-configuration` annotation contains `"replicas":2`: that's what `kubectl apply` (and most GitOps tools) enforce on every run.
+The HPA only logs its own decisions (`New size: 4`, `New size: 6`, now `(x2 over …)`), so the scale-down to 2 came from something else. The `last-applied-configuration` annotation contains `"replicas":2`, and that's what `kubectl apply` (and most GitOps tools) enforce on every run.
 
-**Two controllers write the same field.** The HPA writes `spec.replicas` through the scale subresource. The CD tool writes `spec.replicas` from git. Whoever wrote last wins until the other one runs again. Four pods were killed mid-traffic, and four cold ones replaced them.
+The problem is that two controllers write the same field. The HPA writes `spec.replicas` through the scale subresource, and the CD tool writes `spec.replicas` from git. Whoever wrote last wins until the other one runs again. In this case four pods were killed mid-traffic, and four cold ones replaced them.
 </details>
 
 ## Fix it
 
-Take `replicas` out of the manifest. When an HPA targets a Deployment, the HPA is the only owner of the count.
+Take `replicas` out of the manifest. When an HPA targets a Deployment, the HPA should be the only owner of the count.
 
-Before you apply, a warning that this exercise confirmed the hard way:
+Don't apply it just yet, though. There's a catch, which showed up when this exercise was tested:
 
 ```bash
 kubectl apply -f practice/medium/m18-hpa-vs-gitops-replicas/fixed.yaml     # DON'T, yet
@@ -105,9 +105,9 @@ usage-api   1/1   1     1     3m25s
 Scaled down replica set usage-api-5b847c84c8 from 6 to 1
 ```
 
-The first apply without the field dropped usage-api to **1** pod (below the HPA's minimum of 2). `kubectl apply` saw `replicas` in the last-applied annotation but not in the new file, so it **deleted** the field, and a Deployment with no `replicas` defaults to 1. The HPA restores it within a scaling interval, but in production that's a one-pod outage under load. It only happens once, on the transition.
+The first apply without the field dropped usage-api to 1 pod (below the HPA's minimum of 2). `kubectl apply` saw `replicas` in the last-applied annotation but not in the new file, so it deleted the field, and a Deployment with no `replicas` defaults to 1. The HPA restores it within a scaling interval, but in production that means running on one pod under full load. It only happens once, on the transition.
 
-The safe migration: first update the annotation so kubectl forgets it ever managed `replicas`, **then** apply:
+To migrate safely, first update the annotation so kubectl forgets it ever managed `replicas`, and then apply:
 
 ```bash
 kubectl apply set-last-applied -f practice/medium/m18-hpa-vs-gitops-replicas/fixed.yaml
@@ -125,7 +125,7 @@ usage-api   6/6   6     6     4m35s       <- after set-last-applied
 usage-api   6/6   6     6     4m37s       <- after apply fixed.yaml
 ```
 
-Re-run the apply (or the 60s sync loop with `fixed.yaml`) as often as you like. The replica count is left alone:
+You can re-run the apply (or the 60s sync loop with `fixed.yaml`) as often as you like, and the replica count is left alone:
 
 ```
 horizontalpodautoscaler.autoscaling/usage-api   Deployment/usage-api   cpu: 83%/50%   2         6         6
@@ -142,11 +142,11 @@ kubectl -n practice-m18 delete -f practice/medium/m18-hpa-vs-gitops-replicas/loa
 
 ## Takeaways
 
-- **One field, one owner.** If an HPA (or KEDA, or any autoscaler) scales a workload, remove `replicas` from the manifest, Helm values and Kustomize patches.
-- The signature is in the **Deployment's** events: a scale-down that the HPA's events don't explain, followed by HPA scale-ups. Line it up with your sync/deploy times.
+- A field should have one owner. If an HPA (or KEDA, or any autoscaler) scales a workload, remove `replicas` from the manifest, Helm values and Kustomize patches.
+- Look in the Deployment's events for a scale-down that the HPA's events don't explain, followed by HPA scale-ups. Then line it up with your sync/deploy times.
 - Removing `replicas` from a live, kubectl-applied object drops it to 1 on the first apply. Migrate with `kubectl apply set-last-applied` (or `edit-last-applied`) first.
-- GitOps tools have their own knobs for this (for example, telling the tool to ignore differences in `/spec/replicas`). The cleanest fix is still not declaring it.
-- Every scale-down kills warm pods and every scale-up adds cold ones. Flapping costs latency even when the final count is right.
+- GitOps tools have their own settings for this (for example, telling the tool to ignore differences in `/spec/replicas`). The cleanest fix is still not declaring it.
+- Every scale-down kills warm pods and every scale-up adds cold ones, so flapping costs latency even when the final count is right.
 
 ## Seen in the wild
 

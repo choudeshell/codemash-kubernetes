@@ -1,6 +1,6 @@
 # Easy Exercises
 
-Twenty short, self-contained failures you'll meet in your first month running anything on Kubernetes. Each one takes 10-15 minutes. Each one teaches you to **recognize a signature** and **know which command holds the answer**.
+These are twenty short, self-contained failures of the kind you'll meet in your first month running anything on Kubernetes. Each one takes 10-15 minutes, and the goal is to learn what the problem looks like and which command will show you the answer.
 
 | ID | Exercise | Signature | Concepts |
 |---|---|---|---|
@@ -25,17 +25,17 @@ Twenty short, self-contained failures you'll meet in your first month running an
 | [E19](e19-oneshot-deployment/) | The Script That Succeeded Itself Into a Crash Loop | `Completed` ↔ `CrashLoopBackOff`; `Last State: Terminated, Reason: Completed, Exit Code: 0` | Deployment vs Job, `restartPolicy` |
 | [E20](e20-probe-missing-binary/) | The Health Check That Needed curl | `Readiness probe errored … exec: "curl": executable file not found in $PATH` (never Ready); `Liveness probe failed: sh: curl: not found` → restarts | Exec vs `httpGet` probes |
 
-## How to run a exercise
+## How to run an exercise
 
-All commands run from the **repo root**. Each exercise lives in its own namespace (`practice-eNN`), so exercises don't interfere with each other or with the main breaks.
+All commands run from the **repo root**. Each exercise lives in its own namespace (`practice-eNN`), so exercises don't interfere with each other or with the workshop labs.
 
-1. **Read "The story"** in the exercise's README. Before running anything, guess what you'll see.
+1. **Read "The story"** in the exercise's README, and guess what you'll see before you run anything.
 2. **Break it**: `kubectl apply -f practice/easy/eNN-…/broken.yaml`
-3. **Investigate**: run the commands in order and try to name the problem **before** you open "What you should find." Always pass `-n practice-eNN`.
-4. **Fix it**: `kubectl apply -f practice/easy/eNN-…/fixed.yaml` (some exercises add a step, such as deleting a Job or removing a stray Deployment; the README says so). Confirm it's healthy.
+3. **Investigate**: run the commands in order and try to name the problem before you open "What you should find." Always pass `-n practice-eNN`.
+4. **Fix it**: `kubectl apply -f practice/easy/eNN-…/fixed.yaml`, then confirm it's healthy. Some exercises add a step, such as deleting a Job or removing a stray Deployment, and the README will tell you when that's the case.
 5. **Clean up**: `kubectl delete namespace practice-eNN`
 
-Every command works as-is in bash, zsh and PowerShell. Where a exercise shows an optional `grep`, the PowerShell equivalent is next to it. The one quoting difference (Windows PowerShell 5.1 and `kubectl patch` JSON) is called out in E10.
+Every command works as-is in bash, zsh and PowerShell. Where an exercise shows an optional `grep`, the PowerShell equivalent is next to it. There's one quoting difference, with Windows PowerShell 5.1 and `kubectl patch` JSON, and E10 covers it.
 
 ### The first three commands, for every exercise
 
@@ -45,4 +45,4 @@ kubectl describe pod -n practice-eNN <pod>               # Events, at the bottom
 kubectl logs -n practice-eNN <pod> [--previous]          # only useful if the container actually started
 ```
 
-Half of these exercises have **empty logs**, because the container never started (E01, E02, E04, E08), or there was never a pod at all (E06, E07), or it was somewhere else (E05). Learning to tell when logs can't help you is the point. See [README.md#failure-signatures](../../README.md#failure-signatures) for the status quick reference.
+In about half of these exercises the logs are empty. Sometimes the container never started (E01, E02, E04, E08), sometimes there was never a pod at all (E06, E07), and once it was somewhere else (E05). Part of what you're practicing is telling when logs can't help you. See [README.md#failure-signatures](../../README.md#failure-signatures) for the status quick reference.

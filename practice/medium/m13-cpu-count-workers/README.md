@@ -8,7 +8,7 @@
 
 The bill calculator uses a process pool, sized the way every tutorial says: one worker per CPU. On a developer laptop that's 8 workers, and the laptop has the memory for it. In the cluster, the pod has a 2-CPU, 192Mi limit, which is plenty for 2 workers.
 
-The deploy goes out and the pod is OOMKilled within five seconds, every time. The developer can't reproduce it with `docker run --cpus=2`, because Docker's `--cpus` doesn't change what the app sees either. Running it with the same memory limit locally would have shown the problem.
+After the deploy, the pod is OOMKilled within five seconds, every time. The developer can't reproduce it with `docker run --cpus=2`, because Docker's `--cpus` doesn't change what the app sees either. Running it locally with the same memory limit would have shown the problem.
 
 ## Break it
 
@@ -39,7 +39,7 @@ kubectl -n practice-m13 exec deploy/bill-calculator -- python -c "import os; pri
       memory:  192Mi
 ```
 
-The previous container's log, when you catch it (if you get `unable to retrieve container logs`, try again after the next restart):
+Here's the previous container's log, when you catch it (if you get `unable to retrieve container logs`, try again after the next restart):
 
 ```
 bill-calculator: os.cpu_count()=8 WORKERS env=None -> starting 8 workers
@@ -52,7 +52,7 @@ worker 5 (pid 12) loaded tariff tables
 worker 6 (pid 13) loaded tariff tables
 ```
 
-Seven of eight workers loaded before the kill. 7 × 24MiB of tariff tables + the Python processes > 192Mi.
+Seven of the eight workers loaded before the kill. 7 × 24MiB of tariff tables plus the Python processes is more than 192Mi.
 
 ```
 8                    <- nproc
@@ -60,14 +60,14 @@ Seven of eight workers loaded before the kill. 7 × 24MiB of tariff tables + the
 8 8                  <- os.cpu_count(), sched_getaffinity
 ```
 
-A CPU **limit** isn't a smaller machine. It's a **quota**: the cgroup may use 200ms of CPU time per 100ms wall-clock period, spread over any of the node's 8 cores. The container still sees all 8 cores in `/proc/cpuinfo`, `nproc` and `sched_getaffinity`, because none of them are hidden from it. (A cpuset, from the static CPU manager policy, would hide cores, but almost nobody runs that.) So anything that sizes itself from "number of CPUs" sizes itself for the node.
+A CPU limit doesn't give you a smaller machine. It's a quota: the cgroup may use 200ms of CPU time per 100ms wall-clock period, spread over any of the node's 8 cores. The container still sees all 8 cores in `/proc/cpuinfo`, `nproc` and `sched_getaffinity`, because none of them are hidden from it. (A cpuset, from the static CPU manager policy, would hide cores, but almost nobody runs that.) So anything that sizes itself from "number of CPUs" sizes itself for the node.
 
-With 8 workers under a 2-CPU quota, it would also be slow if it survived: 8 processes sharing 200ms per 100ms means heavy CPU throttling (see [Lab 08](../../../labs/08-cpu-throttle/)).
+Even if it survived, 8 workers under a 2-CPU quota would be slow. Eight processes sharing 200ms per 100ms means heavy CPU throttling (see [Lab 08](../../../labs/08-cpu-throttle/)).
 </details>
 
 ## Fix it
 
-Don't let the app guess. Give it the number from the pod spec with the **downward API**:
+Instead of letting the app guess, give it the number from the pod spec with the downward API:
 
 ```yaml
 env:
@@ -108,16 +108,16 @@ NAME                              CPU(cores)   MEMORY(bytes)
 bill-calculator-87557fb8b-hfpw9   25m          58Mi
 ```
 
-`os.cpu_count()` still says 8; it always will. The app now trusts `WORKERS` instead. If someone changes the CPU limit, the worker count follows it on the next rollout, with no second number to keep in sync.
+`os.cpu_count()` still says 8, and always will, but the app now uses `WORKERS` instead. If someone changes the CPU limit, the worker count follows it on the next rollout, with no second number to keep in sync.
 </details>
 
 ## Takeaways
 
-- **Containers see the node's CPUs.** A CPU limit is a time quota (`cpu.max`), not a smaller CPU count. `nproc`, `os.cpu_count()`, Node's `os.cpus()`, and many thread-pool defaults report the node's cores.
+- Containers see the node's CPUs. A CPU limit is a time quota (`cpu.max`), not a smaller CPU count. `nproc`, `os.cpu_count()`, Node's `os.cpus()`, and many thread-pool defaults report the node's cores.
 - Anything that scales with "number of cores" (worker processes, thread pools, GC threads, connection pools) can be oversized by 4× to 50× on a big node, which multiplies memory and causes throttling.
-- Pass the real number in: `resourceFieldRef: limits.cpu` (downward API) or an explicit env var such as `WORKERS` / `WEB_CONCURRENCY`.
+- Pass the real number in, either with `resourceFieldRef: limits.cpu` (downward API) or an explicit env var such as `WORKERS` / `WEB_CONCURRENCY`.
 - Some runtimes now read cgroup limits themselves (modern JVMs, .NET, recent Go releases for `GOMAXPROCS`, Python 3.13's `os.process_cpu_count()` only with `PYTHON_CPU_COUNT`). Check the version you're on instead of assuming.
-- A container that's OOMKilled at **startup** every time is rarely a leak. Look at how much the app tries to allocate up front, and why.
+- A container that's OOMKilled at startup every time is rarely a leak. Look at how much the app tries to allocate up front, and why.
 
 ## Seen in the wild
 

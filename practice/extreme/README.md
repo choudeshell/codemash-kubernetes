@@ -1,10 +1,10 @@
 # Extreme Exercises
 
-These aren't misconfigurations. They're **distributed-systems failure modes**: retry storms, stampedes, cascades, and poison messages. Every pod is `Running` while the system is on fire. Small services in this namespace amplify, concentrate, or replay load until a small fault becomes an outage, and sometimes the outage outlives the fault.
+The exercises in this folder are about distributed-systems failures rather than misconfigurations: retry storms, stampedes, cascades, and poison messages. The pods can all be `Running` while the system as a whole is falling over. In each one, a few small services amplify, concentrate, or replay load until a small fault turns into an outage, and sometimes the outage lasts longer than the fault did.
 
-X01 (the retry storm and circuit breaker) graduated to the main workshop as [Lab 10](../../labs/10-retry-storm/).
+X01 (the retry storm and circuit breaker) is now part of the main workshop as [Lab 10](../../labs/10-retry-storm/).
 
-Every exercise was run end to end on the workshop cluster (k3d, k8s 1.34), and the logs and numbers in each README are real. **Your numbers will differ by laptop.** The shape of the curves won't.
+Every exercise was run end to end on the workshop cluster (k3d, k8s 1.34), and the logs and numbers in each README are real. Your numbers will depend on your laptop, but the curves should have the same shape.
 
 | ID | Exercise | Signature | Concepts |
 |---|---|---|---|
@@ -20,14 +20,14 @@ Every exercise was run end to end on the workshop cluster (k3d, k8s 1.34), and t
 
 ## How to run an extreme exercise
 
-Budget **45 minutes**, and do it in pairs: one person watches logs, one drives.
+Set aside about 45 minutes. These work best in pairs, with one person watching the logs while the other drives.
 
-1. **Read "The system"** first. Every exercise is 2–4 small services plus a load generator. Know what calls what before you break it.
-2. **Deploy and watch the baseline**: `kubectl apply -f practice/extreme/xNN-…/app.yaml`, then `kubectl logs -f` on the services named in the README. Write down the healthy numbers. You'll need them.
-3. **Pull the trigger** from "Break it" (a fault knob, a scale-down, a restart). **Predict first:** which number moves, and by how much?
-4. **Investigate** with the commands given. The services log a one-line summary every few seconds, so the story is in `kubectl logs -f`, `kubectl top`, and `kubectl get pods -w`.
-5. **Read "Why it happens"** and do the math on paper before you look at the fix.
+1. **Read "The system"** first. Every exercise is 2–4 small services plus a load generator, and it helps to know what calls what before you break it.
+2. **Deploy and watch the baseline**: `kubectl apply -f practice/extreme/xNN-…/app.yaml`, then `kubectl logs -f` on the services named in the README. Write down the healthy numbers so you have something to compare against later.
+3. **Pull the trigger** from "Break it" (a fault knob, a scale-down, a restart). Before you do, predict which number will move and by how much.
+4. **Investigate** with the commands given. The services log a one-line summary every few seconds, so you can follow what's happening with `kubectl logs -f`, `kubectl top`, and `kubectl get pods -w`.
+5. **Read "Why it happens"** and work through the math on paper before you look at the fix.
 6. **Apply `fixed.yaml`**, pull the same trigger, and compare against your baseline.
 7. **Clean up**: `kubectl delete namespace practice-xNN`
 
-These exercises generate real CPU load. Run one at a time on a laptop.
+These exercises generate real CPU load, so if you're on a laptop, run them one at a time.

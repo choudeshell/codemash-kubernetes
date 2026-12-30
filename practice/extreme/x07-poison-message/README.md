@@ -2,15 +2,15 @@
 
 **Difficulty:** Extreme · **Time:** ~45 min · **Concepts:** at-least-once delivery, visibility timeouts, redelivery, CrashLoopBackOff, head-of-line blocking, dead-letter queues, max delivery attempts
 
-> **Signature:** one malformed meter read kills **every** consumer in turn. `kubectl logs --previous` on each `meter-ingest` pod shows **the same message id** (`msg=000295`) with a climbing `delivery=` count. The queue logs `redeliver id=000295 deliveries=17`, all 3 consumers end up in `CrashLoopBackOff`, `acked` drops to **0/s**, and `depth` climbs by 10 per second (1,489 after 4 minutes) while 10,000 good reads wait behind one bad one.
+> **Signature:** one malformed meter read kills every consumer in turn. `kubectl logs --previous` on each `meter-ingest` pod shows the same message id (`msg=000295`) with a climbing `delivery=` count. The queue logs `redeliver id=000295 deliveries=17`, all 3 consumers end up in `CrashLoopBackOff`, `acked` drops to 0/s, and `depth` climbs by 10 per second (1,489 after 4 minutes) while 10,000 good reads wait behind one bad one.
 
 ## The story
 
-It's three days before the month-end bill run. Meter reads stream in from the AMI head-end at 10 per second. Three `meter-ingest` workers price each read against the tariff and write it to the customer's usage history.
+It's three days before the month-end bill run. Meter reads stream in from the AMI head-end at 10 per second, and three `meter-ingest` workers price each read against the tariff and write it to the customer's usage history.
 
 At 02:58 one commercial meter, M-0417, has a firmware fault and reports its register as `"-E-"` instead of a number. The head-end forwards it like any other read.
 
-By 03:00 all three ingest pods are in `CrashLoopBackOff`. By morning the backlog is 300,000 reads. Usage history is 8 hours stale, so the bill run can't start. The on-call engineer restarts the pods (they crash again within seconds), then restarts the queue. That "works", because the queue was in-memory and the restart deleted the bad read **along with 300,000 good ones**.
+By 03:00 all three ingest pods are in `CrashLoopBackOff`. By morning there are 300,000 reads in the backlog and usage history is 8 hours stale, so the bill run can't start. The on-call engineer restarts the pods, which crash again within seconds, and then restarts the queue. That "works", but only because the queue was in-memory and the restart deleted the bad read along with 300,000 good ones.
 
 ## The system
 
@@ -23,7 +23,7 @@ By 03:00 all three ingest pods are in `CrashLoopBackOff`. By morning the backlog
                                   - nack / deadletter
 ```
 
-All plain Python in the `x07-code` ConfigMap. Knobs:
+The code is plain Python in the `x07-code` ConfigMap, with these settings:
 
 | Knob | Where | Broken value | What it does |
 |---|---|---|---|
@@ -43,7 +43,7 @@ kubectl -n practice-x07 logs -f deploy/queue                             # termi
 kubectl -n practice-x07 get pods -l app=meter-ingest -w                  # terminal 2
 ```
 
-Healthy: everything published gets acked, and the queue stays empty:
+When it's healthy, everything published gets acked and the queue stays close to empty:
 
 ```
 queue depth=1     ready=0     inflight=1  oldest=   0s | in=10.0/s acked=10.0/s redelivered=0 dlq=0 | most-delivered id=000138 x1
@@ -73,7 +73,7 @@ kubectl -n practice-x07 exec deploy/queue -- wget -qO- "http://127.0.0.1:8080/pe
 
 Questions:
 
-1. Do the three pods crash on **different** data or the **same** data?
+1. Do the three pods crash on different data or the same data?
 2. Once a pod comes back from backoff, how many good reads does it process before it crashes again? Why?
 3. What would restarting the queue do?
 
@@ -82,7 +82,7 @@ Questions:
 
 Captured on the workshop cluster. Poison published at 02:57:56 and got id `000295`.
 
-**Every consumer's last words are about the same message:**
+Every consumer's last log lines are about the same message:
 
 ```
 $ kubectl -n practice-x07 logs meter-ingest-f66d8595c-9t5bc --previous
@@ -98,7 +98,7 @@ $ kubectl -n practice-x07 logs meter-ingest-f66d8595c-ntjgf --previous
 ERROR msg=000295 delivery=15 body={"meter": "M-0417", ... "kwh": "-E-" ...}: ValueError: could not convert string to float: '-E-'
 ```
 
-**The queue hands it out every 10 seconds, to whoever asks next:**
+The queue hands that message out every 10 seconds, to whichever consumer asks next:
 
 ```
 02:58:07   redeliver id=000295 deliveries=2 (visibility timeout expired, never acked)
@@ -107,13 +107,13 @@ ERROR msg=000295 delivery=15 body={"meter": "M-0417", ... "kwh": "-E-" ...}: Val
 ...
 ```
 
-**For the first minute, it looks like a nuisance.** Pods restart, but two of the three are always up, and acks keep pace:
+For the first minute it looks like a minor problem. Pods restart, but two of the three are always up, and acks keep pace:
 
 ```
 02:58:31 queue depth=2     ready=0     inflight=2  oldest=  34s | in=10.0/s acked=10.0/s redelivered=1 dlq=0 | most-delivered id=000295 x4
 ```
 
-**Then CrashLoopBackOff catches up.** Each crash doubles that pod's restart delay (10s, 20s, 40s, 80s...). Soon all three pods are waiting out their backoff at the same time:
+Then CrashLoopBackOff catches up. Each crash doubles that pod's restart delay (10s, 20s, 40s, 80s...), and soon all three pods are waiting out their backoff at the same time:
 
 ```
 == 23:00:57
@@ -130,16 +130,16 @@ meter-ingest-f66d8595c-w4dfk   0/1   CrashLoopBackOff   4 (34s ago)   3m32s
 03:01:56 queue depth=1489  ready=1488  inflight=1  oldest= 239s | in=10.0/s acked= 0.0/s redelivered=0 dlq=0 | most-delivered id=000295 x17
 ```
 
-`acked=0.0/s`, depth +50 every 5 seconds, `oldest` = the poison message's age.
+At this point `acked=0.0/s`, the depth grows by 50 every 5 seconds, and `oldest` is the age of the poison message.
 
-**Answer to question 2: zero.** The queue hands out the oldest visible message first, and the oldest message is always `000295`. A pod that comes back from backoff claims it **as its very first message** and dies again. It never gets to the good reads. The bad message is at the head of the line, and it blocks everything behind it (*head-of-line blocking*).
+**Answer to question 2: zero.** The queue hands out the oldest visible message first, and the oldest message is always `000295`. A pod that comes back from backoff claims it as its very first message and dies again, so it never gets to the good reads. This is called *head-of-line blocking*: the bad message is at the front of the line and holds up everything behind it.
 
-**Answer to question 3:** the queue is in-memory. Restarting it "fixes" everything instantly by deleting the poison message, and 1,489 good meter reads with it. That fix will make it into the incident report.
+**Answer to question 3:** the queue is in-memory. Restarting it "fixes" everything instantly by deleting the poison message, but the 1,489 good meter reads go with it, and now you have a data-loss incident to write up.
 </details>
 
 ## Why it happens
 
-Message queues guarantee **at-least-once** delivery. If a consumer claims a message and doesn't ack it before the visibility timeout, the queue assumes the consumer died and gives the message to someone else. That's the right behavior for a consumer that crashed because of a node failure or OOM. It's the wrong behavior when the **message** is what crashed the consumer.
+Message queues like this one guarantee at-least-once delivery. If a consumer claims a message and doesn't ack it before the visibility timeout, the queue assumes the consumer died and gives the message to someone else. That's what you want when a consumer crashed because of a node failure or OOM. It's not what you want when the message itself caused the crash.
 
 ```python
 while True:
@@ -160,20 +160,20 @@ while True:
             call(f"/nack?id={m['id']}")                          # let someone retry it (maybe it was transient)
 ```
 
-The loop:
+Here's the loop that creates:
 
 1. A consumer claims the poison message, raises, and the process exits without acking.
 2. 10 seconds later the queue redelivers it to the next consumer that asks. That consumer crashes too.
 3. Each crash makes the kubelet wait longer before restarting that container (CrashLoopBackOff, doubling up to 5 minutes).
-4. Once every pod is in backoff, **nobody** consumes. Capacity drops from 30 reads/s to almost 0, while 10/s keep arriving.
+4. Once every pod is in backoff, nothing is consuming. Capacity drops from 30 reads/s to almost 0, while 10/s keep arriving.
 
 Three design choices combine here:
 
 - **Crash on bad input.** One bad record takes down the whole worker, along with any other messages it was holding.
-- **Unlimited redelivery.** No limit on how often the queue will hand out a message that has never succeeded.
+- **Unlimited redelivery.** The queue will keep handing out a message that has never succeeded, with no limit.
 - **Oldest first.** Ordering is usually a feature (meter reads should be applied in order), but it means the poison message is always next in line.
 
-Kubernetes' restart policy makes this look like an infrastructure problem (`CrashLoopBackOff`, `Exit Code: 1`). It's a **data** problem. The fastest way to tell the two apart is to compare `--previous` logs across replicas: same input, same crash.
+Kubernetes' restart policy makes this look like an infrastructure problem (`CrashLoopBackOff`, `Exit Code: 1`), but the problem is in the data. The fastest way to tell is to compare `--previous` logs across replicas and see whether they all crashed on the same input.
 
 ## Fix it
 
@@ -182,11 +182,11 @@ kubectl apply -f practice/extreme/x07-poison-message/fixed.yaml
 kubectl -n practice-x07 rollout status deploy/meter-ingest
 ```
 
-Don't restart the queue. You want its backlog and its evidence. Only the consumers change:
+Don't restart the queue, because you want to keep both the backlog and the evidence. Only the consumers change:
 
 | | Broken | Fixed | Why |
 |---|---|---|---|
-| `CATCH_ERRORS` | off | **on** | A bad message fails **that message**, not the process. The consumer logs it, `nack`s it, and moves on. |
+| `CATCH_ERRORS` | off | **on** | A bad message no longer takes down the process. The consumer logs it, `nack`s it, and moves on. |
 | `MAX_ATTEMPTS` | unlimited | **3** | After 3 failed deliveries, the message goes to the **dead-letter queue**, where a human can look at it. Retries are still allowed for errors that might be transient. |
 
 <details>
@@ -204,7 +204,7 @@ The first claim after the rollout sees `deliveries=19`, which is over the limit,
 (~03:03:55) queue depth=1     ready=0     inflight=1  oldest=   0s | in=10.0/s acked=10.0/s redelivered=0 dlq=1 | ...
 ```
 
-From 1,639 messages to empty in about 100 seconds. The DLQ holds exactly one message, the bad read:
+It goes from 1,639 messages to empty in about 100 seconds, and the only thing in the DLQ is the bad read:
 
 ```
 $ kubectl -n practice-x07 exec deploy/queue -- wget -qO- http://127.0.0.1:8080/dlq
@@ -224,7 +224,7 @@ Now send another bad read (`kubectl -n practice-x07 delete job bad-meter-read`, 
 [pod/meter-ingest-...-wwmk9] ERROR msg=000191 delivery=3 body={... "kwh": "-E-" ...}: ValueError: could not convert string to float: '-E-'
 ```
 
-Three attempts in two seconds, then dead-lettered. `RESTARTS` stays at 0 and `acked` never drops below 10/s.
+It's dead-lettered after three attempts in two seconds. `RESTARTS` stays at 0 and `acked` never drops below 10/s.
 
 (In that capture we had just restarted the queue, so ids started over. Also note the burst of `visibility timeout expired` redeliveries during the consumer rollout: pods that were killed mid-message never acked, so their messages were delivered again. That's at-least-once delivery working as designed, and the reason consumers must be idempotent. See X08.)
 </details>
@@ -239,21 +239,21 @@ Three attempts in two seconds, then dead-lettered. `RESTARTS` stays at 0 and `ac
 | Time from bad read to dead-lettered | never | **~2 s** |
 | Backlog of 1,639 drained after the fix in | | ~100 s (at ~28 reads/s) |
 
-Your timings will vary with your laptop and the kubelet's backoff state. The shape won't.
+Expect different timings depending on your laptop and the kubelet's backoff state, but the same overall behavior.
 
 ## Takeaways
 
-- **The same message id in every replica's `--previous` logs means a poison message.** Before debugging the code or the cluster, compare the crashing input across pods.
-- **At-least-once delivery + crash-on-bad-input = a crash loop that hops between replicas.** Adding replicas doesn't help: each one takes its turn dying.
-- **Bound redelivery.** Every queue consumer needs a max-attempts limit and a dead-letter queue (SQS redrive policy, RabbitMQ dead-letter exchange, Kafka DLT topic, Service Bus `MaxDeliveryCount`). Unlimited redelivery means "retry this until something changes," and for bad data nothing ever will.
-- **Catch errors per message, not per process.** One record must never be able to take down the worker.
-- **CrashLoopBackOff can turn a partial outage into a total one.** The backoff exists to protect the node, but for a consumer it means "stop consuming for up to 5 minutes."
-- **Alert on DLQ depth and on queue age** (`oldest`), not just consumer health. A DLQ nobody looks at is the same as deleting data.
-- **Don't fix a queue by restarting it.** An in-memory or non-durable queue that "recovers" on restart has just thrown away your backlog.
+- **If every replica's `--previous` logs show the same message id, you have a poison message.** Before debugging the code or the cluster, compare the crashing input across pods.
+- **Adding replicas doesn't help.** With at-least-once delivery and a consumer that crashes on bad input, the crash loop just moves from one replica to the next.
+- **Put a limit on redelivery.** Every queue consumer needs a max-attempts limit and a dead-letter queue (SQS redrive policy, RabbitMQ dead-letter exchange, Kafka DLT topic, Service Bus `MaxDeliveryCount`). Unlimited redelivery means retrying until something changes, and bad data isn't going to change.
+- **Catch errors per message.** A single bad record shouldn't be able to take down the worker.
+- **CrashLoopBackOff can turn a partial outage into a total one.** The backoff is there to protect the node, but for a consumer it means not consuming anything for up to 5 minutes.
+- **Alert on DLQ depth and on queue age** (`oldest`), not just consumer health. If nobody looks at the DLQ, you may as well be deleting the data.
+- **Don't fix a queue by restarting it.** If an in-memory or non-durable queue "recovers" on restart, that's because it threw away your backlog.
 
 ## Seen in the wild
 
-Poison messages are a classic incident in any queue-driven pipeline: a record with an unexpected null, an encoding the parser can't handle, or a payload larger than a buffer is redelivered forever and stalls an entire consumer group. On Kafka it often shows up as one partition's lag growing while the others are fine, because the consumer keeps re-reading the same offset. Teams usually discover they have no DLQ only after the first one, and the post-incident action item is almost always "add max delivery count + DLQ + an alert on DLQ depth."
+Poison messages turn up in all kinds of queue-driven pipelines. A record with an unexpected null, an encoding the parser can't handle, or a payload larger than a buffer is redelivered forever and stalls an entire consumer group. On Kafka it often shows up as one partition's lag growing while the others are fine, because the consumer keeps re-reading the same offset. Teams often find out they have no DLQ when the first one hits, and the post-incident action item is almost always "add max delivery count + DLQ + an alert on DLQ depth."
 
 ## Clean up
 

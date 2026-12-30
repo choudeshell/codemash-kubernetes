@@ -6,9 +6,9 @@
 
 ## The story
 
-The billing service calls the meter-read API thousands of times an hour. Every time meter-api deploys, billing logs a handful of failed calls, and a few invoices go out with "estimated" reads instead of actual ones. The deploy dashboard is green: `successfully rolled out`, zero restarts. The meter-api team says, "Our service never went down, we have three replicas and a rolling update."
+The billing service calls the meter-read API thousands of times an hour. Every time meter-api deploys, billing logs a handful of failed calls, and a few invoices go out with "estimated" reads instead of actual ones. The deploy dashboard shows `successfully rolled out` and zero restarts. The meter-api team says, "Our service never went down, we have three replicas and a rolling update."
 
-They're right that it never went *down*. It just stopped answering some requests for a fraction of a second, three times per deploy.
+They're right that it never went down. But three times per deploy, it stopped answering some requests for a fraction of a second.
 
 ## Break it
 
@@ -25,7 +25,7 @@ kubectl -n practice-m06 rollout restart deploy/meter-api
 kubectl -n practice-m06 rollout status deploy/meter-api
 ```
 
-Note `total_err` before and after. Do it twice: the number is your **errors per deploy**.
+Compare `total_err` before and after. Do it twice, and you'll have a decent idea of your errors per deploy.
 
 ## Investigate
 
@@ -40,7 +40,7 @@ kubectl -n practice-m06 get cm meter-api -o yaml                       # what do
 <details>
 <summary>What you should find</summary>
 
-Client, steady state then one rollout:
+The client log, showing steady state and then one rollout:
 
 ```
 02:25:41 last 5s: ok=488 err=0  total_err=6
@@ -51,21 +51,21 @@ Client, steady state then one rollout:
 02:26:06 last 5s: ok=457 err=11 (ConnectionResetError x1, RemoteDisconnected x9, TimeoutError x1)  total_err=28
 ```
 
-(Those first 6 errors, before any rollout, are `ConnectionRefusedError`: the client started while the pods were `Running` but Python hadn't bound its port yet. No readiness probe, so Kubernetes sent traffic anyway. That's the same bug at the other end of a pod's life.)
+(The first 6 errors, before any rollout, are `ConnectionRefusedError`. The client started while the pods were `Running` but before Python had bound its port. There's no readiness probe, so Kubernetes sent traffic anyway. It's the same kind of bug at the other end of a pod's life.)
 
-Server logs of a pod being replaced:
+The server log from a pod being replaced:
 
 ```
 02:20:11 meter-api listening on :8080
 02:21:00 SIGTERM received, exiting immediately
 ```
 
-`describe deploy`: no readiness probe, no `lifecycle`, default 30s grace period that the app never uses.
+`describe deploy` shows no readiness probe, no `lifecycle`, and the default 30s grace period, which the app never uses.
 
-**The pod deletion race.** When a pod is deleted, two things start **at the same time**, and nothing orders them:
+This is a race. When a pod is deleted, two things start at the same time, and nothing orders them:
 
-1. The kubelet runs the `preStop` hook (if any), then sends **SIGTERM** to the container.
-2. The endpoints controller removes the pod from the Service's EndpointSlices, and **then** every node's kube-proxy rewrites its rules.
+1. The kubelet runs the `preStop` hook (if any), then sends SIGTERM to the container.
+2. The endpoints controller removes the pod from the Service's EndpointSlices, and only then does every node's kube-proxy rewrite its rules.
 
 Step 2 takes longer than step 1, sometimes a lot longer on a busy cluster. This app exits the instant SIGTERM arrives, so:
 
@@ -83,7 +83,7 @@ kubectl apply -f practice/medium/m06-graceful-shutdown/fixed.yaml
 kubectl -n practice-m06 rollout status deploy/meter-api
 ```
 
-This first rollout still drops requests, because the **old** pods being replaced are the broken ones. Now measure again:
+This first rollout still drops requests, because the old pods being replaced are the broken ones. Now measure again:
 
 ```bash
 kubectl -n practice-m06 rollout restart deploy/meter-api
@@ -103,7 +103,7 @@ kubectl -n practice-m06 logs deploy/billing-client --tail=8
 02:27:36 last 5s: ok=488 err=0  total_err=43
 ```
 
-Zero errors across three graceful rollouts. A pod being replaced now logs:
+That's zero errors across three graceful rollouts. A pod being replaced now logs:
 
 ```
 02:27:20 meter-api listening on :8080
@@ -111,23 +111,23 @@ Zero errors across three graceful rollouts. A pod being replaced now logs:
 02:27:54 drained, exiting
 ```
 
-The `Killing` event for that pod was at 02:27:46. The 5 seconds between `Killing` and `SIGTERM` is the `preStop` sleep. You'll also see harmless `Readiness probe failed: HTTP probe failed with statuscode: 503` events on terminating pods. That's the app reporting "I'm leaving" on purpose.
+The `Killing` event for that pod was at 02:27:46. The 5 seconds between `Killing` and `SIGTERM` is the `preStop` sleep. You'll also see harmless `Readiness probe failed: HTTP probe failed with statuscode: 503` events on terminating pods, which is the app deliberately reporting that it's on its way out.
 </details>
 
 What `fixed.yaml` changes:
 
-1. **`preStop: sleep 5`**: the kubelet waits 5s **before** sending SIGTERM, giving endpoint removal time to reach every node. This one change does most of the work.
-2. **Drain on SIGTERM**: fail `/readyz`, answer in-flight and keep-alive requests with `Connection: close` for 3s, then exit cleanly.
-3. **readinessProbe**: new pods get traffic only once they actually answer.
-4. `terminationGracePeriodSeconds: 20` covers preStop + drain with room to spare. If they run past the grace period, the pod gets SIGKILL anyway.
+1. **`preStop: sleep 5`** makes the kubelet wait 5s before sending SIGTERM, which gives endpoint removal time to reach every node. This one change does most of the work.
+2. **Draining on SIGTERM** means the app fails `/readyz`, answers in-flight and keep-alive requests with `Connection: close` for 3s, then exits cleanly.
+3. **The readinessProbe** keeps traffic away from new pods until they actually answer.
+4. `terminationGracePeriodSeconds: 20` covers preStop + drain with room to spare. If they ran past the grace period, the pod would get SIGKILL anyway.
 
 ## Takeaways
 
-- Kubernetes does **not** wait for traffic to stop before sending SIGTERM. Removing a pod from endpoints and signaling it happen in parallel. A `preStop` sleep is the standard way to close that gap.
-- An app that exits immediately on SIGTERM drops requests on **every** deploy, scale-down, and node drain. "Rolled out successfully with zero restarts" doesn't mean zero errors.
-- Measure errors per deploy from the **caller's** side. The server never sees the requests it dropped.
-- A readiness probe guards the start of a pod's life. preStop + draining guard the end. You need both.
-- Python as PID 1 ignores SIGTERM by default (Lab 02). This app handled it, just badly. Handling the signal is only half the job; **what you do** with it matters.
+- Kubernetes doesn't wait for traffic to stop before sending SIGTERM. Removing a pod from endpoints and signaling it happen in parallel, and a `preStop` sleep is the standard way to close that gap.
+- An app that exits immediately on SIGTERM drops requests on every deploy, scale-down, and node drain. "Rolled out successfully with zero restarts" doesn't mean zero errors.
+- Measure errors per deploy from the caller's side, because the server never sees the requests it dropped.
+- You need protection at both ends of a pod's life: a readiness probe for the start, and preStop plus draining for the end.
+- Python as PID 1 ignores SIGTERM by default (Lab 02). This app does handle it, but by quitting on the spot. What the handler does matters as much as having one.
 
 ## Clean up
 

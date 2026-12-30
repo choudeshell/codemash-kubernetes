@@ -2,13 +2,13 @@
 
 **Difficulty:** Extreme · **Time:** ~45 min · **Concepts:** timeout ordering, retries of non-idempotent operations, abandoned work, deadline propagation, idempotency keys, at-least-once vs exactly-once effects
 
-> **Signature:** customers see **failures**, but the ledger shows the **same invoice charged two or three times**. One minute of a slow `payments` service: billrun reports ~60% of auto-pays failed, yet **every** invoice was charged, **184 of 370 more than once** (139 of them three times), and **$153,699.84** overbilled. `payments` logs `charged INV-ELE-00126 $507.92 after 3.0s, but the caller already hung up`, about 7 times per second.
+> **Signature:** customers see failures, but the ledger shows the same invoice charged two or three times. After one minute of a slow `payments` service, billrun reports ~60% of auto-pays failed, yet every invoice was charged, 184 of 370 more than once (139 of them three times), and customers were overbilled by $153,699.84. `payments` logs `charged INV-ELE-00126 $507.92 after 3.0s, but the caller already hung up`, about 7 times per second.
 
 ## The story
 
-It's the month-end bill run. Auto-pay customers are charged by `billrun` → `gateway` → `payments`, four invoices a second. Each of the three teams set its timeouts independently, and each choice looks sensible on its own: the gateway team picked "2 s per attempt, 2 retries" from a best-practices blog post. The billrun team picked 5 seconds.
+It's the month-end bill run. Auto-pay customers are charged by `billrun` → `gateway` → `payments`, four invoices a second. Each team set its timeouts independently, and each choice looks sensible on its own. The gateway team took "2 s per attempt, 2 retries" from a best-practices blog post, and the billrun team picked 5 seconds.
 
-At 03:16 the card processor slows down and authorizations take about 2.5 seconds. For a minute, the billrun dashboard shows 60% failures. The next morning, the call center gets flooded: customers whose payment "failed" have been charged two or three times. Some were charged **three** times **and** received a "your payment failed" email.
+At 03:16 the card processor slows down and authorizations take about 2.5 seconds. For a minute, the billrun dashboard shows 60% failures. The next morning the call center is flooded with customers whose payment "failed" but who were charged two or three times. Some of them were charged three times and also got a "your payment failed" email.
 
 ## The system
 
@@ -20,7 +20,7 @@ At 03:16 the card processor slows down and authorizations take about 2.5 seconds
                           no deadline passed down             keeps going even if the caller left
 ```
 
-Plain Python in the `x08-code` ConfigMap. Knobs:
+The services are plain Python in the `x08-code` ConfigMap. Here's what you can adjust:
 
 | Knob | Where | Broken value | What it does |
 |---|---|---|---|
@@ -50,11 +50,11 @@ gateway requests= 4.0/s attempts= 4.0/s ok= 4.0/s failed= 0.0/s attempt-timeouts
 billrun sent=120 paid_ok=116 | last 5s: ok=20 errors=0 {'ok': 20}
 ```
 
-One request, one attempt, one charge.
+Each request makes one attempt and produces one charge.
 
 ## Break it
 
-Card authorization gets slow for one minute:
+Slow down card authorization for one minute:
 
 ```bash
 kubectl -n practice-x08 exec deploy/payments -- wget -qO- --post-data '' "http://127.0.0.1:8080/fault?slow_ms=2500"
@@ -77,9 +77,9 @@ kubectl -n practice-x08 exec deploy/payments -- wget -qO- http://127.0.0.1:8080/
 <details>
 <summary>What you should find</summary>
 
-Captured on the workshop cluster. Fault on 03:16:34, off 03:17:34.
+This was captured on the workshop cluster, with the fault on at 03:16:34 and off at 03:17:34.
 
-**Billrun (what the business sees):** about 60% of payments fail with a client timeout:
+**Billrun** is what the business sees. About 60% of payments fail with a client timeout:
 
 ```
 03:16:43 billrun sent=140 paid_ok=109 | last 5s: ok=8 errors=10 {'ok': 8, 'timeout': 10}
@@ -87,14 +87,14 @@ Captured on the workshop cluster. Fault on 03:16:34, off 03:17:34.
 03:17:33 billrun sent=340 paid_ok=189 | last 5s: ok=10 errors=14 {'timeout': 14, 'ok': 10}
 ```
 
-**Gateway:** 4 requests/s turn into ~10 attempts/s. Most attempts time out at 2 s:
+**Gateway** turns 4 requests/s into ~10 attempts/s, and most of those attempts time out at 2 s:
 
 ```
 gateway requests= 4.0/s attempts= 9.6/s ok= 2.4/s failed= 1.6/s attempt-timeouts= 7.2/s
 gateway requests= 4.0/s attempts=10.4/s ok= 2.2/s failed= 1.6/s attempt-timeouts= 8.0/s
 ```
 
-**Payments:** every one of those "timed out" attempts finishes anyway, **and commits a charge**. About 7 charges per second land after the caller has hung up (`nobody-listening`):
+**Payments** finishes every one of those "timed out" attempts anyway and commits a charge. About 7 charges per second land after the caller has hung up (`nobody-listening`):
 
 ```
 03:16:43 payments in= 9.0/s charged= 8.0/s nobody-listening= 5.8/s ... p50=2411ms | LEDGER charges=144 invoices=125 DUPLICATES=12 overbilled=$9,300.86
@@ -112,14 +112,14 @@ gateway requests= 4.0/s attempts=10.4/s ok= 2.2/s failed= 1.6/s attempt-timeouts
  "examples": [{"invoice": "INV-ELE-00330", "times_charged": 3}, ...]}
 ```
 
-370 invoices were sent and **370 were charged**: every "failed" payment went through at least once. 184 were charged more than once. Payments' own latency (p50 ~2.6 s) is well under billrun's 5 s, so with a single attempt every payment would have succeeded. The retries turned "slow" into "failed and charged three times".
+370 invoices were sent and all 370 were charged, so every "failed" payment went through at least once. 184 were charged more than once. Payments' own latency (p50 ~2.6 s) is well under billrun's 5 s, so with a single attempt every payment would have succeeded. It was the retries that turned slow payments into failed ones with up to three charges.
 </details>
 
 ## Why it happens
 
-Three separate mistakes, each harmless on its own:
+There are three separate mistakes here, and it takes the combination to do this much damage:
 
-**1. Timeouts are upside down.** The gateway will spend up to 3 × 2 s = **6 s** on a payment. Billrun waits **5 s**. So the outer caller can give up while the gateway is still retrying for it. And the gateway's 2 s attempt timeout is **shorter than payments' normal slow-day latency**, so every slow attempt "fails" from the gateway's point of view, even though it's about to succeed.
+**1. The timeouts are upside down.** The gateway will spend up to 3 × 2 s = 6 s on a payment, but billrun only waits 5 s, so the outer caller can give up while the gateway is still retrying for it. The gateway's 2 s attempt timeout is also shorter than payments' latency on an ordinary slow day, so slow attempts "fail" from the gateway's point of view even though they're about to succeed.
 
 ```
 billrun   |-------- 5s --------|  gives up
@@ -129,13 +129,13 @@ payments  |--- 2.5s ---|                      attempt 1 commits ... nobody is li
                             |--- 2.5s ---|    attempt 3 commits ... billrun already left
 ```
 
-**2. Timeouts don't cancel work.** A client timeout only stops the client from waiting. The server has no idea: it finishes authorizing the card and inserts the charge. Most HTTP stacks (and most gRPC servers that ignore their context) behave this way.
+**2. Timeouts don't cancel work.** A client timeout only stops the client from waiting. The server doesn't know that happened, so it finishes authorizing the card and inserts the charge. Most HTTP stacks (and most gRPC servers that ignore their context) behave this way.
 
 **3. Charging isn't idempotent.** Each retry is a brand-new request. Payments has no way to know attempt 2 is the same payment as attempt 1, so it charges again.
 
-Retries are only safe for operations that are **idempotent**: doing them twice has the same effect as doing them once. `GET /invoice` is. `POST /charge` isn't, unless you make it so.
+Retries are only safe for operations that are idempotent, meaning that doing them twice has the same effect as doing them once. `GET /invoice` is idempotent. `POST /charge` isn't unless you build it that way.
 
-The relevant code. Gateway:
+Here's the relevant code from the gateway:
 
 ```python
 key = str(uuid.uuid4())                       # ONE key per logical payment, reused on every retry
@@ -150,7 +150,7 @@ for attempt in range(1 + RETRIES):
     ...
 ```
 
-Payments:
+And from payments:
 
 ```python
 if key:
@@ -165,7 +165,7 @@ if deadline and time.time() > deadline:                # caller has given up: do
 db.execute("INSERT INTO ledger (invoice, amount, idem_key, at) ...")   # idem_key is UNIQUE
 ```
 
-(Simplified slightly. See `payments.py` in `app.yaml`. In a real payment flow you'd check the deadline before you call the card network, and use the idempotency key with the processor too. Stripe, Adyen and most payment APIs accept one.)
+(This is simplified slightly; see `payments.py` in `app.yaml`. In a real payment flow you'd check the deadline before you call the card network, and use the idempotency key with the processor too. Stripe, Adyen and most payment APIs accept one.)
 
 ## Fix it
 
@@ -176,18 +176,18 @@ kubectl -n practice-x08 rollout status deploy/gateway
 
 | | Broken | Fixed | Why |
 |---|---|---|---|
-| billrun `CLIENT_TIMEOUT_S` | 5 | **12** | The outermost caller waits the **longest**... |
-| gateway `TOTAL_BUDGET_MS` | none | **10000** | ...every layer's **total** fits inside its caller's timeout... |
-| gateway `ATTEMPT_TIMEOUT_MS` | 2000 | **5000** | ...and a single attempt is longer than the callee's realistic slow-day latency, so slow ≠ failed. |
+| billrun `CLIENT_TIMEOUT_S` | 5 | **12** | The outermost caller waits the longest... |
+| gateway `TOTAL_BUDGET_MS` | none | **10000** | ...every layer's total fits inside its caller's timeout... |
+| gateway `ATTEMPT_TIMEOUT_MS` | 2000 | **5000** | ...and a single attempt is longer than the callee's realistic slow-day latency, so a slow payment doesn't count as a failed one. |
 | gateway `DEADLINE_PROPAGATION` | off | **on** | Tell payments how long we'll wait. Payments won't commit after that, so a timed-out attempt has no side effect. |
 | gateway + payments `IDEMPOTENCY` | off | **on** | Retries carry the same key. Payments returns the original charge instead of making a new one. |
 
-Repeat the exact same trigger (`slow_ms=2500` for 60 s).
+Now repeat the same trigger (`slow_ms=2500` for 60 s).
 
 <details>
 <summary>What you should find</summary>
 
-Same fault, same 2.5 s p50. No retries are needed, because one attempt now has 5 s:
+The fault is the same, but no retries are needed, because one attempt now has 5 s to finish:
 
 ```
 03:18:42 billrun sent=200 paid_ok=190 | last 5s: ok=20 errors=0 {'ok': 20}
@@ -199,7 +199,7 @@ Same fault, same 2.5 s p50. No retries are needed, because one attempt now has 5
 {"charges": 360, "invoices": 360, "duplicate_invoices": 0, "extra_charges": 0, "overbilled_usd": 0}
 ```
 
-**Now a worse fault**, which beats even the fixed timeouts: `slow_ms=6000` (each charge takes 3.2 to 9.2 s) for 60 s. Attempts **do** time out and retry, so this is where deadlines and idempotency do the work:
+Next, try a worse fault that's too slow even for the fixed timeouts: `slow_ms=6000` (each charge takes 3.2 to 9.2 s) for 60 s. Attempts do time out and retry this time, so deadlines and idempotency have to do the work:
 
 ```
 03:19:46 payments in=10.0/s charged= 0.8/s nobody-listening= 0.0/s deadline-rejected= 3.4/s deduped= 5.4/s p50=4376ms | LEDGER charges=400 invoices=400 DUPLICATES=0 overbilled=$0.00
@@ -212,7 +212,7 @@ gateway requests= 4.0/s attempts=10.2/s ok= 1.4/s failed= 3.2/s attempt-timeouts
 {"charges": 509, "invoices": 509, "duplicate_invoices": 0, "extra_charges": 0, "overbilled_usd": 0}
 ```
 
-Payments really is too slow now, and billrun sees failures (`http_504`). But they're **honest** failures: `deadline-rejected` means "I didn't charge, because you'd already stopped waiting." `deduped` means "you already asked for this, here's the original answer (or: still working on it)." `nobody-listening` stays at **0**, and every invoice was charged at most once. A failed payment is retried tomorrow. A double charge becomes a refund, a complaint, and possibly a regulator.
+Payments really is too slow now, and billrun sees failures (`http_504`), but nobody gets charged twice. `deadline-rejected` means payments didn't charge because the caller had already stopped waiting. `deduped` means it had already seen that request, so it returned the original answer (or said it was still working on it). `nobody-listening` stays at 0, and every invoice was charged at most once. You can retry a failed payment tomorrow, but a double charge means a refund, a complaint, and possibly a regulator.
 </details>
 
 ### Before / after (measured, 60 s of slow card authorization)
@@ -225,20 +225,20 @@ Payments really is too slow now, and billrun sees failures (`http_504`). But the
 | Invoices charged more than once | **184 / 370** (139 three times) | **0** / 360 | **0** / 509 |
 | Overbilled | **$153,699.84** | $0 | $0 |
 
-Your numbers will vary with your laptop. The duplicates won't go away until the fix is in.
+The exact numbers depend on your laptop, but you'll keep getting duplicates until the fix is in.
 
 ## Takeaways
 
-- **Timeouts must shrink as you go down the stack.** Outer caller > sum of inner attempts > a single attempt > the callee's realistic slow-day latency. If any layer gives up before the layer below it, the work below is wasted, or worse, it completes and nobody knows.
-- **A timeout doesn't cancel anything.** It only stops the caller from waiting. Propagate a deadline (gRPC does this natively; with HTTP use a header) and have the callee check it before any side effect.
-- **Never retry a non-idempotent operation without an idempotency key.** Generate the key once per logical operation, reuse it on every retry, and store it **in the same transaction** as the side effect (here: a `UNIQUE` column on the ledger).
-- **"Failed" is ambiguous over a network.** A timeout means "I don't know whether it happened." Design every write so that "try again" is safe.
-- **At-least-once delivery + idempotent handling ≈ exactly-once effects.** That's the only exactly-once you get in a distributed system.
-- **Reconcile.** A periodic `GROUP BY invoice HAVING COUNT(*) > 1` against the ledger would have caught this within minutes instead of via the call center.
+- **Timeouts must shrink as you go down the stack.** Outer caller > sum of inner attempts > a single attempt > the callee's realistic slow-day latency. If a layer gives up before the one below it, the work below is wasted or, worse, completes without anyone knowing.
+- **A timeout doesn't cancel the work.** It only stops the caller from waiting. Propagate a deadline (gRPC does this natively; with HTTP use a header) and have the callee check it before any side effect.
+- **Never retry a non-idempotent operation without an idempotency key.** Generate the key once per logical operation, reuse it on every retry, and store it in the same transaction as the side effect (here: a `UNIQUE` column on the ledger).
+- **A timeout doesn't tell you whether the operation happened.** Design every write so that it's safe to try again.
+- **At-least-once delivery + idempotent handling ≈ exactly-once effects.** In a distributed system, that's as close to exactly-once as you'll get.
+- **Reconcile regularly.** A periodic `GROUP BY invoice HAVING COUNT(*) > 1` against the ledger would have caught this within minutes, well before the call center did.
 
 ## Seen in the wild
 
-Double charges from client retries are common enough that payment APIs (Stripe, Adyen, Square, PayPal and others) all support an idempotency-key header, and their docs explain this exact failure. The same pattern shows up wherever a write is retried by a gateway, service mesh, or SDK with default retry settings: duplicate orders, duplicate emails, duplicate ledger entries. Teams usually find out from customers or from finance reconciliation, because every individual service's dashboard looked fine except for "some timeouts."
+Double charges from client retries are common enough that payment APIs (Stripe, Adyen, Square, PayPal and others) all support an idempotency-key header, and their docs explain this same failure. The same pattern shows up wherever a write is retried by a gateway, service mesh, or SDK with default retry settings: duplicate orders, duplicate emails, duplicate ledger entries. Teams usually find out from customers or from finance reconciliation, because each service's own dashboard looked fine apart from "some timeouts."
 
 ## Clean up
 

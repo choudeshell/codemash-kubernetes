@@ -6,7 +6,7 @@
 
 ## The story
 
-The meter-archive operator puts a finalizer on every meter-reader pod. That way, when a reader is deleted, the operator can first copy its buffered readings to cold storage, then remove the finalizer so the deletion completes. The operator was uninstalled last week during a cleanup. Nobody noticed until someone tried to delete a reader pod, and then its namespace. Both are still there.
+The meter-archive operator puts a finalizer on every meter-reader pod. That way, when a reader is deleted, the operator can first copy its buffered readings to cold storage, then remove the finalizer so the deletion completes. The operator was uninstalled last week during a cleanup, and nobody noticed until someone tried to delete a reader pod, and then its namespace. Both are still there.
 
 ## Break it
 
@@ -34,7 +34,7 @@ pod "meter-reader-0" deleted from practice-e10 namespace
 error: timed out waiting for the condition on pods/meter-reader-0
 ```
 
-**`deleted` means "deletion requested", not "gone."** The API server accepted the request and set a `deletionTimestamp`. The object stays until its finalizer list is empty.
+When kubectl says `deleted`, it means the deletion was requested, not that the pod is gone. The API server accepted the request and set a `deletionTimestamp`, but the object stays until its finalizer list is empty.
 
 For the first couple of seconds (the 2s grace period), the pod shows `Terminating`:
 
@@ -50,7 +50,7 @@ NAME             READY   STATUS   RESTARTS   AGE
 meter-reader-0   0/1     Error    0          104s
 ```
 
-Recent kubectl versions only print `Terminating` for pods that are still running. Once the containers have stopped, they show the final status (`Error` / `Completed`) even though the pod is being deleted, so **STATUS alone won't tell you a pod is stuck.** (Older kubectl shows `Terminating` the whole time.) These fields will:
+Recent kubectl versions only print `Terminating` for pods that are still running. Once the containers have stopped, they show the final status (`Error` / `Completed`) even though the pod is being deleted, so **STATUS alone won't tell you a pod is stuck.** (Older kubectl shows `Terminating` the whole time.) These fields will tell you:
 
 ```
 $ kubectl get pod meter-reader-0 -n practice-e10 -o jsonpath='{.metadata.finalizers}'
@@ -60,7 +60,7 @@ NAME             PHASE    DELETING-SINCE         FINALIZERS
 meter-reader-0   Failed   2026-10-03T02:17:52Z   [example.com/meter-archive]
 ```
 
-A `deletionTimestamp` plus a finalizer means: **"someone was supposed to clean up and say 'done'. Nobody has."** Kubernetes is doing what it promised. It won't delete the pod until `example.com/meter-archive` is removed, and the controller that would remove it is gone.
+A `deletionTimestamp` plus a finalizer means something was supposed to clean up and then remove the finalizer, and that hasn't happened. Kubernetes is behaving correctly here. It won't delete the pod until `example.com/meter-archive` is removed, and the controller that would remove it is gone.
 
 ### It gets worse: delete the namespace
 
@@ -78,12 +78,12 @@ NAME             READY   STATUS   RESTARTS   AGE
 meter-reader-0   0/1     Error    0          2m30s
 ```
 
-A namespace can't finish deleting while any object inside it still exists. One forgotten finalizer on one pod blocks the whole namespace. (On the test cluster the namespace's `status.conditions` claimed `All content successfully removed` while the pod was clearly still there. Trust `get pod`, not the summary.)
+A namespace can't finish deleting while any object inside it still exists, so one forgotten finalizer on one pod blocks the whole namespace. (On the test cluster the namespace's `status.conditions` claimed `All content successfully removed` while the pod was clearly still there. Trust `get pod`, not the summary.)
 </details>
 
 ## Fix it
 
-First ask whether the cleanup the finalizer protects **still needs to happen**. If the operator just restarted, fix the operator and let it remove the finalizer. Here, the operator is gone for good and the readings are already archived, so remove the finalizer by hand:
+First, ask whether the cleanup that the finalizer protects **still needs to happen**. If the operator is only down temporarily, fix the operator and let it remove the finalizer. Here, the operator is gone for good and the readings are already archived, so remove the finalizer by hand:
 
 macOS / Linux / PowerShell 7.3+:
 
@@ -115,15 +115,15 @@ kubectl apply -f practice/easy/e10-finalizer-stuck/fixed.yaml
 kubectl delete pod meter-reader-0 -n practice-e10                  # returns in ~2s, actually gone
 ```
 
-> **Side note:** applying `fixed.yaml` over the stuck pod also works. Apply notices the finalizer was in the last-applied config and is now missing, so it removes it (`Warning: Detected changes to resource meter-reader-0 which is currently being deleted.`). That only works because *you* added the finalizer with `apply`. Finalizers added by controllers aren't in your last-applied config, so for those `kubectl patch` is the tool.
+> **Side note:** applying `fixed.yaml` over the stuck pod also works. Apply notices the finalizer was in the last-applied config and is now missing, so it removes it (`Warning: Detected changes to resource meter-reader-0 which is currently being deleted.`). That only works because *you* added the finalizer with `apply`. Finalizers added by controllers aren't in your last-applied config, so for those you need `kubectl patch`.
 
 ## Takeaways
 
-- Stuck deletion → check `metadata.finalizers` and `metadata.deletionTimestamp`. Both set = waiting for a controller to finish cleanup.
+- When a deletion is stuck, check `metadata.finalizers` and `metadata.deletionTimestamp`. If both are set, the object is waiting for a controller to finish cleanup.
 - `kubectl delete` printing `deleted` means the request was accepted, not that the object is gone.
-- Don't trust STATUS alone: a stuck pod can show `Error` or `Completed`, not just `Terminating`.
-- Removing a finalizer by hand skips the cleanup it guarded (orphaned volumes, cloud load balancers, DNS records, unarchived data). Find out who owns it first: the finalizer name usually tells you (`kubernetes.io/pvc-protection`, `service.kubernetes.io/load-balancer-cleanup`, …).
-- A stuck namespace is almost always a stuck object inside it. Find that object and fix it. Don't patch the namespace's own finalizers.
+- Don't rely on STATUS alone. A stuck pod can show `Error` or `Completed`, not just `Terminating`.
+- Removing a finalizer by hand skips the cleanup it guarded (orphaned volumes, cloud load balancers, DNS records, unarchived data). Find out who owns it first. The finalizer name usually tells you (`kubernetes.io/pvc-protection`, `service.kubernetes.io/load-balancer-cleanup`, …).
+- A stuck namespace is almost always caused by a stuck object inside it. Find and fix that object, and don't patch the namespace's own finalizers.
 
 ## Clean up
 
@@ -131,4 +131,4 @@ kubectl delete pod meter-reader-0 -n practice-e10                  # returns in 
 kubectl delete namespace practice-e10
 ```
 
-If the namespace hangs in `Terminating`, the patch above wasn't applied. Run it, and the namespace finishes deleting.
+If the namespace hangs in `Terminating`, the patch above wasn't applied. Run it and the namespace will finish deleting.

@@ -2,7 +2,7 @@
 
 > **Spoilers.** Don't open this until you've run the First Five Minutes and written down your diagnosis.
 
-25 scenarios you have not seen in the labs. Same signatures, new costumes. Every one was verified on the workshop cluster; the "Where the answer is" column quotes the real output.
+These 25 scenarios aren't in the labs, but the signatures will look familiar. Every one was verified on the workshop cluster, and the "Where the answer is" column quotes the real output.
 
 ```bash
 ./scripts/practice.sh            # random one          (Windows: .\scripts\practice.ps1)
@@ -27,7 +27,7 @@
 | 12 | `reporting-batch` | `Pending` | Events: `1 node(s) had untolerated taint {dedicated: batch}, 1 didn't match ... selector` | Toleration says `value: reports`, the taint is `dedicated=batch` | `value: batch` | 01b |
 | 13 | `invoice-mailer` | `RunContainerError` → `CrashLoopBackOff`, exit 128 | Events: `exec: "pyhton": executable file not found in $PATH` | Typo in `command` | `python` | the container never ran, so logs are empty |
 | 14 | `weather-sync` | `CrashLoopBackOff`, **exit 2** | `logs --previous`: `error: argument --interval-seconds: invalid int value: '5m'` | Args written for a different CLI version (`--interval 5m`) | `--interval-seconds 300` | exit 2 = usage error |
-| 15 | `tariff-api` | `0/1 Running`, 0 restarts, **no Unhealthy events at all** | describe → `Readiness: http-get ... delay=600s` | `initialDelaySeconds: 600`. Kubernetes isn't even checking yet. | Use a `startupProbe` or a sane delay | 02 |
+| 15 | `tariff-api` | `0/1 Running`, 0 restarts, **no Unhealthy events at all** | describe → `Readiness: http-get ... delay=600s` | `initialDelaySeconds: 600`, so Kubernetes hasn't started checking yet | Use a `startupProbe` or a sane delay | 02 |
 | 16 | `demand-forecast` | `ContainerCreating` (stuck) | Events: `FailedMount ... configmap references non-existent config key: forecast.yml` | `items.key` says `.yml`, the ConfigMap key is `.yaml` | `key: forecast.yaml` | 03 |
 | 17 | `site-sync` | `Init:Error` → `Init:CrashLoopBackOff` | `logs <pod> -c migrate`: `ERROR: column "timezone" of relation "sites" already exists` | Non-idempotent migration in an init container | Make migrations idempotent / run them as a Job | 05 |
 | 18 | `budget-alerts` | Deployment `0/0`, no pods, **no errors anywhere** | `get deploy` → READY `0/0`; annotation `incident-note: scaled down during INC-2207` | Someone scaled it to zero during an incident and never scaled back | `kubectl scale deploy budget-alerts --replicas=1` | 03 (nothing failed) |
@@ -41,10 +41,10 @@
 
 ## Debrief: the patterns that matter
 
-- **Exit codes sort the restart loops.** `1`/`2` = the app told you why (#3, #14, #22). `137 + OOMKilled` = the kernel (#8). `137 + Error` = a probe (#7, #23). `128` = it never started (#13).
-- **No pods at all? Look one level up.** When a Deployment shows `0/N` and `get pods` is empty, the error is on the **ReplicaSet** (#19, #25): `kubectl describe rs -l app=<name>`.
-- **Running ≠ Ready ≠ healthy.** #4 and #15 are `Running` with `0/1`. #23 is `1/1 Running` and restarting. #9 and #21 are all green, and broken.
-- **Nothing failed ≠ nothing wrong.** #18 and #24 have no errors anywhere. Someone turned them off. Read annotations and the `SUSPEND` column.
-- **Init containers need `-c`.** `kubectl logs <pod>` shows the main container, which never started (#5, #17).
-- **Pending isn't always CPU** (#2, #6, #11, #12). Read the actual reason.
-- **An EndpointSlice tells you which half is broken.** No addresses = selector (#9). Addresses but no port = named port mismatch (#21). Addresses with `ready: false` = readiness (#4).
+- **Use the exit code to sort out restart loops.** With `1` or `2`, the app told you why in its logs (#3, #14, #22). `137 + OOMKilled` is the kernel (#8), and `137 + Error` is a probe (#7, #23). `128` means the container never started (#13).
+- **If there are no pods at all, look one level up.** When a Deployment shows `0/N` and `get pods` is empty, the error is on the **ReplicaSet** (#19, #25): `kubectl describe rs -l app=<name>`.
+- **Running, Ready, and healthy are three different things.** #4 and #15 are `Running` with `0/1`. #23 is `1/1 Running` but keeps restarting. #9 and #21 look completely green and are still broken.
+- **Something can be wrong without any errors.** #18 and #24 don't show a single error, because someone turned them off. Check annotations and the `SUSPEND` column.
+- **Init container logs need `-c`.** By default, `kubectl logs <pod>` shows the main container, which never started (#5, #17).
+- **Pending isn't always about CPU** (#2, #6, #11, #12). Read the reason in the event.
+- **An EndpointSlice tells you which part is broken.** No addresses points to the selector (#9). Addresses with no port means a named port mismatch (#21). Addresses with `ready: false` means a readiness problem (#4).

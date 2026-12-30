@@ -6,9 +6,9 @@
 
 ## The story
 
-Security review flagged that "any pod can talk to anything," so the platform team rolled out a `default-deny-all` NetworkPolicy to every namespace on Friday afternoon. On Monday the invoice builder can't fetch tariff rates, so no utility invoices go out. The tariff team says their API is up, and it is: it answers fine on `localhost`. The invoice team says nothing in their code changed, and that's true too.
+Security review flagged that "any pod can talk to anything," so the platform team rolled out a `default-deny-all` NetworkPolicy to every namespace on Friday afternoon. On Monday the invoice builder can't fetch tariff rates, so no utility invoices go out. The tariff team says their API is up, and it does answer fine on `localhost`. The invoice team says nothing in their code has changed, which is also true.
 
-Nobody on either team thinks about NetworkPolicy, because nobody on either team deployed one.
+Neither team thinks to check NetworkPolicy, because neither team deployed one.
 
 ## Break it
 
@@ -20,7 +20,7 @@ kubectl -n lab-07 logs deploy/invoice-builder -f   # Ctrl-C after a few lines
 
 ## Investigate
 
-Rule out the usual suspects first, then look for what's between the pods.
+Rule out the common causes first, then look at what sits between the pods.
 
 ```bash
 kubectl -n lab-07 get pods -o wide
@@ -36,14 +36,14 @@ kubectl -n lab-07 describe networkpolicy default-deny-all
 <details>
 <summary>What you should find</summary>
 
-Client logs: **both** steps fail, every time.
+In the client logs, both steps fail every time:
 
 ```
 dns  tariff-api.lab-07.svc.cluster.local FAILED: [Errno -3] Try again
 http 10.43.52.68:9898 FAILED after 0.0s: <urlopen error [Errno 111] Connection refused>
 ```
 
-But the server side looks perfect:
+But everything looks fine on the server side:
 
 ```
 NAME               ADDRESSTYPE   PORTS   ENDPOINTS    AGE
@@ -58,7 +58,7 @@ $ kubectl -n lab-07 exec deploy/tariff-api -- wget -qO- http://localhost:9898/ve
 }
 ```
 
-The app is up and the Service has an endpoint, but nobody can reach either one. DNS from the client:
+The app is up and the Service has an endpoint, but the client can't reach either one. Here's DNS from the client, followed by a direct call to the Service's IP:
 
 ```
 ;; connection timed out; no servers could be reached
@@ -70,7 +70,7 @@ nslookup: write to '10.43.0.10': Connection refused
 wget: can't connect to remote host (10.43.52.68): Connection refused
 ```
 
-That's the clue: `10.43.0.10` is cluster DNS, and **every other namespace is resolving names just fine right now.** The problem is between this namespace and everything else:
+The useful clue is the DNS failure. `10.43.0.10` is cluster DNS, and every other namespace is resolving names just fine right now. That puts the problem between this namespace and everything else:
 
 ```
 NAME               POD-SELECTOR   AGE
@@ -85,14 +85,14 @@ Spec:
   Policy Types: Ingress, Egress
 ```
 
-`podSelector: {}` selects every pod. Listing `Egress` in `policyTypes` with no egress rules means **no outbound traffic at all, including DNS**.
+`podSelector: {}` selects every pod. Listing `Egress` in `policyTypes` with no egress rules blocks all outbound traffic, **including DNS**.
 
-> **Refused vs timeout, and why this cluster lies a little.** On most CNIs (Calico, Cilium, AWS VPC CNI), a NetworkPolicy *drops* packets silently, and you get `i/o timeout` / `context deadline exceeded` after however long your client waits. k3s enforces NetworkPolicy with **kube-router**, which *rejects* blocked packets, so here you get an instant `Connection refused` instead. Either way, the tell is the same: **the endpoint is healthy, the app answers on localhost, and the caller still can't connect.** Normally `refused` means "no endpoints or wrong port" (see Lab 06). When the endpoints are fine, suspect policy.
+> **Refused vs timeout on this cluster.** On most CNIs (Calico, Cilium, AWS VPC CNI), a NetworkPolicy *drops* packets silently, and you get `i/o timeout` / `context deadline exceeded` after however long your client waits. k3s enforces NetworkPolicy with **kube-router**, which *rejects* blocked packets, so here you get an instant `Connection refused` instead. The pattern to look for is the same either way: the endpoint is healthy, the app answers on localhost, and the caller still can't connect. Normally `refused` means "no endpoints or wrong port" (see Lab 06). If the endpoints are fine, suspect a policy.
 </details>
 
 ## Fix it
 
-Keep the default-deny (it's a good baseline). Add what the apps need: DNS egress for every pod, plus **both halves** of the invoice-builder → tariff-api conversation (egress from the client, ingress to the server).
+Keep the default-deny policy, since it's a good baseline, and add what the apps need. That's DNS egress for every pod, plus both sides of the invoice-builder → tariff-api connection (egress from the client and ingress to the server).
 
 ```bash
 kubectl apply -f labs/07-network-policy/fixed.yaml
@@ -105,15 +105,15 @@ dns  tariff-api.lab-07.svc.cluster.local -> 10.43.52.68
 http 10.43.52.68:9898 OK in 0.00s
 ```
 
-> Try it: delete only `allow-dns-egress` and watch DNS break again while the call-by-IP keeps working. Then put it back.
+> If you want to experiment, delete only `allow-dns-egress`. DNS will break again while the call by IP keeps working. Put it back when you're done.
 
 ## Takeaways
 
-- NetworkPolicies are **additive allow-lists**. Once any policy selects a pod for a direction, everything in that direction not explicitly allowed is blocked.
-- An egress default-deny **must** ship with a DNS allow rule (UDP **and** TCP 53 to `k8s-app=kube-dns` in `kube-system`). Otherwise every name lookup in the namespace fails.
-- When both sides have default-deny, a connection needs **egress on the client and ingress on the server**. Half a fix looks exactly like no fix.
-- "Healthy endpoints + app answers on localhost + caller can't connect" = something in the path. `kubectl get networkpolicy -n <ns>` takes two seconds; run it early.
-- Learn your CNI's failure style: dropped packets (`timeout`) on most, rejected packets (`refused`) on kube-router/k3s.
+- NetworkPolicies are additive allow-lists. Once any policy selects a pod for a direction, anything in that direction that isn't explicitly allowed is blocked.
+- An egress default-deny always needs a DNS allow rule to go with it (UDP **and** TCP 53 to `k8s-app=kube-dns` in `kube-system`). Otherwise every name lookup in the namespace fails.
+- When both sides have default-deny, a connection needs egress on the client and ingress on the server. If you only fix one side, it looks the same as not fixing it at all.
+- If the endpoints are healthy and the app answers on localhost but the caller can't connect, something in the path is blocking it. `kubectl get networkpolicy -n <ns>` only takes a couple of seconds, so run it early.
+- Find out how your CNI blocks traffic: dropped packets (`timeout`) on most, rejected packets (`refused`) on kube-router/k3s.
 
 ## Clean up
 

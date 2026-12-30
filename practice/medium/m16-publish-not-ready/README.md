@@ -6,11 +6,11 @@
 
 ## The story
 
-tariff-lookup needs about 30 seconds after start to load rate tables, and it answers `503` until then. The team did this properly: a readiness probe that fails until the tables are loaded. In the load test, rollouts were clean.
+tariff-lookup needs about 30 seconds after start to load rate tables, and it answers `503` until then. The team handled this properly, with a readiness probe that fails until the tables are loaded. In the load test, rollouts were clean.
 
-In production, the billing portal logs a burst of `503 Service Unavailable` on every tariff-lookup deploy. The team adds a longer `initialDelaySeconds`, then a startup probe. Nothing changes. The pods aren't Ready, so how is anyone talking to them?
+In production, the billing portal logs a burst of `503 Service Unavailable` on every tariff-lookup deploy. The team tries a longer `initialDelaySeconds`, then a startup probe, and nothing changes. The pods aren't Ready, so how is anyone talking to them?
 
-Nobody looks at the Service. It was copied from a StatefulSet tutorial three months ago.
+Nobody has looked at the Service, which was copied from a StatefulSet tutorial three months ago.
 
 ## Break it
 
@@ -29,7 +29,7 @@ kubectl -n practice-m16 logs portal-client -f                # watch the errors 
 
 ## Investigate
 
-Run these **during** the rollout (open a second terminal, or re-run `rollout restart`):
+Run these during the rollout (open a second terminal, or re-run `rollout restart`):
 
 ```bash
 kubectl -n practice-m16 get pods
@@ -52,7 +52,7 @@ tariff-lookup-58b79d7658-mr27s   1/1     Running   0          61s
 tariff-lookup-76c795bc7d-cpqk8   0/1     Running   0          12s
 ```
 
-But the EndpointSlice has all four, and the not-ready one is marked `ready=true`:
+But the EndpointSlice has all four pods, and the not-ready one is marked `ready=true`:
 
 ```
 tariff-lookup-58b79d7658-m4nxk  ready=true  serving=true  terminating=false
@@ -61,7 +61,7 @@ tariff-lookup-58b79d7658-mr27s  ready=true  serving=true  terminating=false
 tariff-lookup-76c795bc7d-cpqk8  ready=true  serving=false  terminating=false
 ```
 
-`serving=false` is the pod's real readiness. `ready=true` is what kube-proxy routes on, and it's been overridden. The client:
+`serving=false` is the pod's real readiness. `ready=true` is what kube-proxy routes on, and it's been overridden. You can see the effect in the client log:
 
 ```
 03:07:59 requests=120 ok=59 errors=61
@@ -71,30 +71,30 @@ tariff-lookup-76c795bc7d-cpqk8  ready=true  serving=false  terminating=false
 03:09:24 requests=280 ok=177 errors=103
 ```
 
-Error types over the rollout:
+Here are the error types over the rollout:
 
 ```
      98 ERROR: wget: server returned error: HTTP/1.0 503 Service Unavailable
       2 ERROR: wget: download timed out
 ```
 
-The 503s come from warming pods. The timeouts come from old pods that had already exited but were still listed: with this flag, terminating pods stay in rotation too.
+The 503s come from warming pods. The timeouts come from old pods that had already exited but were still listed, because with this flag terminating pods stay in rotation too.
 
-The Service spec has it:
+The cause is in the Service spec:
 
 ```yaml
 spec:
   publishNotReadyAddresses: true
 ```
 
-**`publishNotReadyAddresses: true` tells Kubernetes to publish every selected pod's address regardless of readiness.** It exists for StatefulSet peer discovery: a database or consensus cluster (etcd, ZooKeeper, Cassandra) needs its members to find each other by DNS *before* any of them is Ready, because they can't become Ready without each other. On a client-facing Service, it switches off the safety net your readiness probe provides.
+`publishNotReadyAddresses: true` tells Kubernetes to publish every selected pod's address regardless of readiness. It exists for StatefulSet peer discovery: a database or consensus cluster (etcd, ZooKeeper, Cassandra) needs its members to find each other by DNS *before* any of them is Ready, because they can't become Ready without each other. On a client-facing Service, it switches off the protection your readiness probe provides.
 
 > The pods, the Deployment and the probe are all correct here. The bug is in a different object, which is why `describe pod` alone won't find it.
 </details>
 
 ## Fix it
 
-Delete the line from the client-facing Service. (If you need peer discovery, use a **separate** headless Service for that, and keep this one for clients.)
+Delete the line from the client-facing Service. (If you need peer discovery, use a separate headless Service for that, and keep this one for clients.)
 
 ```bash
 kubectl apply -f practice/medium/m16-publish-not-ready/fixed.yaml
@@ -119,7 +119,7 @@ tariff-lookup-76c795bc7d-dvk5l  ready=true  serving=true
 tariff-lookup-65d77b9cb5-88wpd  ready=false  serving=false
 ```
 
-A full rollout of three slow-starting pods:
+Here's a full rollout of three slow-starting pods:
 
 ```
 03:09:34 requests=300 ok=197 errors=103
@@ -132,15 +132,15 @@ A full rollout of three slow-starting pods:
 03:11:18 requests=500 ok=396 errors=104
 ```
 
-No 503s at all: the errors counter went from 103 to 104 over a whole rollout. That one timeout is a different, smaller problem: an old pod exited on SIGTERM a moment before every node stopped routing to it. That's the graceful-shutdown race from M06 (fix: a short `preStop` sleep).
+There are no 503s at all, and the errors counter only went from 103 to 104 over a whole rollout. That one timeout is a different, smaller problem: an old pod exited on SIGTERM a moment before every node stopped routing to it. That's the graceful-shutdown race from M06 (fix: a short `preStop` sleep).
 </details>
 
 ## Takeaways
 
-- A readiness probe only protects you if the **Service honours it**. `publishNotReadyAddresses: true` makes the Service ignore readiness entirely, including for terminating pods.
-- EndpointSlice conditions tell you what the data plane sees: `serving` = the pod's own readiness, `ready` = what traffic is routed on. If they disagree, look at the Service.
-- `publishNotReadyAddresses` belongs on headless Services used by StatefulSet members to find each other. Give clients a separate, normal Service.
-- "Pods are 0/1 but still get traffic" = check the Service, not the probe.
+- A readiness probe only protects you if the Service honours it. `publishNotReadyAddresses: true` makes the Service ignore readiness entirely, including for terminating pods.
+- EndpointSlice conditions tell you what the data plane sees. `serving` is the pod's own readiness, and `ready` is what traffic is routed on. If they disagree, look at the Service.
+- `publishNotReadyAddresses` belongs on headless Services that StatefulSet members use to find each other. Give clients a separate, normal Service.
+- If pods are 0/1 but still get traffic, check the Service before you start adjusting the probe.
 
 ## Seen in the wild
 

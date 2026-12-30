@@ -13,13 +13,11 @@
 
 ## The story
 
-It's the month-end bill run. The scheduler pushes 5 invoices per second through `edge` → `orders` → `pricing`. At 02:00 a tariff-table index rebuild makes `pricing` slow for about a minute. Someone notices, the rebuild finishes, pricing is fast again.
+It's the month-end bill run. The scheduler pushes 5 invoices per second through `edge` → `orders` → `pricing`. At 02:00 a tariff-table index rebuild makes `pricing` slow for about a minute. Someone notices, the rebuild finishes, and pricing is fast again. But the bill run stays at 0% success for the next hour.
 
-The bill run stays at 0% for the next hour.
+Every dashboard points at pricing, which is 100% busy with a queue of 1,000 and 25-second waits. But pricing's code is healthy and the fault is gone. The traffic is what's keeping it down. Five invoices a second are turning into eighty quote requests a second by the time they reach pricing, and pricing can handle forty.
 
-Every dashboard says pricing is the problem: 100% busy, a queue of 1,000, 25-second waits. But pricing's own code is healthy, and its fault is gone. What's keeping it down is the traffic. Five invoices a second are arriving at pricing as **eighty** quote requests a second, and pricing can do forty.
-
-Someone restarts pricing "just to see," and the whole system recovers in ten seconds. That goes in the incident report as the fix. It isn't one. It'll happen again next month.
+Someone restarts pricing "just to see," and the whole system recovers in ten seconds. The restart goes into the incident report as the fix, but nothing that caused the problem has changed, so it can happen again next month.
 
 ## The system
 
@@ -31,13 +29,13 @@ Someone restarts pricing "just to see," and the whole system recovers in ten sec
                            immediately   immediately     queue up to 1000
 ```
 
-All four are the same small Python programs (in the `x01-code` ConfigMap). `edge` and `orders` both run `tier.py`. Every behaviour is an env var:
+All four are the same small Python programs (in the `x01-code` ConfigMap). `edge` and `orders` both run `tier.py`. Their behaviour is controlled by env vars:
 
 | Knob | Where | Broken value | What it does |
 |---|---|---|---|
 | `RETRIES` | edge, orders | `3` | Extra attempts after the first. Any error or timeout → try again. |
 | `BACKOFF_MS` | edge, orders | `0` | Wait before retrying. `0` = immediately. |
-| `TIMEOUT_MS` | edge, orders | `3000` | Per-attempt timeout. **Same at every layer.** |
+| `TIMEOUT_MS` | edge, orders | `3000` | Per-attempt timeout. It's the same at every layer. |
 | `RETRY_BUDGET` | edge, orders | `0` (unlimited) | Max retries as a fraction of requests. |
 | `CIRCUIT_BREAKER` | edge, orders | `off` | Stop calling a dependency that's failing. |
 | `FALLBACK` | edge, orders | `off` | On failure, return the last good price (marked `degraded`). |
@@ -46,7 +44,7 @@ All four are the same small Python programs (in the `x01-code` ConfigMap). `edge
 
 `pricing` also has a fault-injection endpoint: `/fault?slow_ms=N` adds N ms to every quote.
 
-> Why an HTTP knob instead of `kubectl set env`? `set env` changes the pod template, which **restarts** pricing, and a restart throws the queue away. That hides the whole failure. Keep that in mind; it comes back at the end.
+> The fault is an HTTP endpoint and not a `kubectl set env` because `set env` changes the pod template, which restarts pricing. A restart throws the queue away and hides the whole failure. Keep that in mind, because it comes up again at the end.
 
 ## Baseline
 
@@ -56,7 +54,7 @@ kubectl -n lab-10 get pods                       # 4 pods, all 1/1
 kubectl -n lab-10 logs -f -l exercise=x01 --prefix --max-log-requests=4
 ```
 
-Every service prints one line every 5 seconds. Healthy looks like this. Every tier sees 5/s and sends 5/s (`x1.0`), and pricing is 12% busy:
+Every service prints one line every 5 seconds. When things are healthy, every tier sees 5/s and sends 5/s (`x1.0`), and pricing is 12% busy:
 
 ```
 loadgen  sent= 5.0/s  ok= 5.0/s  degraded= 0.0/s  fail= 0.0/s  success=100.0%  p50=54ms  p99=57ms
@@ -65,7 +63,7 @@ orders   rps_in=   5.0  calls_out=   5.0/s  (x1.0)  retries=  0.0/s  ok=  5.0/s 
 pricing  rps_in=   5.0  done=  5.0/s  rejected=  0.0/s  queue=   0/1000  util= 12%  wait_p50=0ms  wait_p99=0ms
 ```
 
-Tip: open four terminals, one per service (`kubectl -n lab-10 logs -f deploy/pricing`, etc.). It's easier to read than the merged stream.
+It's easier to follow if you open four terminals, one per service (`kubectl -n lab-10 logs -f deploy/pricing`, etc.), instead of reading the merged stream.
 
 ## Break it
 
@@ -78,7 +76,7 @@ kubectl -n lab-10 exec deploy/pricing -- wget -qO- "http://127.0.0.1:8080/fault?
 # ... keep watching for 2 more minutes
 ```
 
-(`127.0.0.1`, not `localhost`: busybox `wget` tries IPv6 `::1` first, and the server only listens on IPv4.)
+(Use `127.0.0.1` here, not `localhost`. Busybox `wget` tries IPv6 `::1` first, and the server only listens on IPv4.)
 
 ## Investigate
 
@@ -98,21 +96,21 @@ kubectl -n lab-10 exec deploy/pricing -- wget -qO- http://127.0.0.1:8080/stats
 kubectl -n lab-10 top pods
 ```
 
-Things to look for: what is pricing's `rps_in` compared to the loadgen's `sent`? What is `wait_p50` compared to the callers' 3s timeout? Is pricing idle or busy after the fault is gone?
+As you watch, compare pricing's `rps_in` with the loadgen's `sent`, and `wait_p50` with the callers' 3s timeout. Once the fault is gone, check whether pricing is idle or busy.
 
 <details>
 <summary>What you should find</summary>
 
-Captured on the workshop cluster. The fault went on at 02:27:10 and came off at 02:28:10.
+This was captured on the workshop cluster. The fault went on at 02:27:10 and came off at 02:28:10.
 
-**1. The slowdown (02:27:10 to 02:27:25).** Pricing is 100% busy and the queue builds at about 1/s. Latency climbs toward the 3s timeout. No retries yet:
+**1. The slowdown (02:27:10 to 02:27:25).** Pricing is 100% busy and the queue builds at about 1/s. Latency climbs toward the 3s timeout, but there are no retries yet:
 
 ```
 02:27:18 pricing  rps_in=   5.0  done=  4.0/s  rejected=  0.0/s  queue=   8/1000  util=100%  wait_p50=1211ms  ...  FAULT slow_ms=450
 02:27:23 pricing  rps_in=   5.8  done=  4.0/s  rejected=  0.0/s  queue=  17/1000  util=100%  wait_p50=2222ms  ...  FAULT slow_ms=450
 ```
 
-**2. The storm (02:27:28 onward).** Queue wait passes 3s, so the callers start timing out and retrying. Each tier multiplies:
+**2. The storm (02:27:28 onward).** Once the queue wait passes 3s, the callers start timing out and retrying, and each tier multiplies the traffic:
 
 ```
 02:27:39 edge     rps_in=   5.0  calls_out=  20.0/s  (x4.0)  retries= 15.0/s  ok=  0.0/s  failed=  5.0/s  timeouts= 20.0/s
@@ -121,7 +119,7 @@ Captured on the workshop cluster. The fault went on at 02:27:10 and came off at 
 02:28:05 loadgen  sent= 5.0/s  ok= 0.0/s  degraded= 0.0/s  fail= 5.0/s  success=  0.0%
 ```
 
-5 invoices/s → 20 order requests/s → **80 quote requests/s**. Pricing's queue is full (1,000), and the oldest request in it has waited 36 seconds for a caller that gave up 33 seconds ago.
+That's 5 invoices/s → 20 order requests/s → **80 quote requests/s**. Pricing's queue is full (1,000), and the oldest request in it has waited 36 seconds for a caller that gave up 33 seconds ago.
 
 **3. The fault is gone (02:28:10) and nothing changes.** Pricing is fast again: `done` jumps from 4/s to its full capacity of ~40/s. Success stays at 0%:
 
@@ -135,11 +133,11 @@ Captured on the workshop cluster. The fault went on at 02:27:10 and came off at 
 02:30:35 loadgen  sent= 5.0/s  ok= 0.2/s  degraded= 0.0/s  fail= 4.0/s  success=  4.8%  p50=9016ms  p99=12012ms
 ```
 
-Two and a half minutes after the fault was removed, pricing computes **39.6 quotes per second at 99% utilization, and every one of them is wasted**. Each quote waited 25 seconds in the queue (1,000 / 40/s = 25s, exactly). Its caller hung up after 3. We watched for 2.5 minutes in two separate runs and it never moved. Nothing in the math says it ever will (see below).
+Two and a half minutes after the fault was removed, pricing is computing 39.6 quotes per second at 99% utilization, and practically all of that work is wasted. Each quote waited 25 seconds in the queue (1,000 / 40/s = 25s, exactly), but its caller hung up after 3. We watched for 2.5 minutes in two separate runs and it didn't recover. The math below suggests it never would.
 
-`kubectl top` shows nothing interesting: pricing barely uses CPU, because its "work" is waiting on a worker slot. **This failure is invisible to CPU-based autoscaling and CPU alerts.**
+`kubectl top` shows nothing interesting: pricing barely uses CPU, because its "work" is waiting on a worker slot. That means CPU-based autoscaling and CPU alerts won't see this failure.
 
-**4. The "fix" everyone reaches for.** `kubectl -n lab-10 rollout restart deploy/pricing` at 02:30:40:
+**4. Restarting pricing.** This is the output after running `kubectl -n lab-10 rollout restart deploy/pricing` at 02:30:40:
 
 ```
 02:30:45 loadgen  sent= 5.0/s  ok= 7.0/s  ...  success= 62.5%
@@ -147,33 +145,33 @@ Two and a half minutes after the fault was removed, pricing computes **39.6 quot
 02:30:55 loadgen  sent= 5.0/s  ok= 5.0/s  ...  success=100.0%  p50=53ms
 ```
 
-Fully recovered in 10 seconds. The restart dropped 1,000 doomed requests, which gave the system a short gap to get back into the good state. Nothing about the design changed.
+It fully recovered in 10 seconds. The restart dropped 1,000 requests that were going to fail anyway, and that gave the system enough of a gap to get back to a good state. The design hasn't changed, though.
 </details>
 
 ## Why it happens
 
-**Amplification.** Each client makes up to `1 + RETRIES` attempts, and each layer's attempts become the next layer's requests. These multiply:
+**Amplification.** Each client makes up to `1 + RETRIES` attempts, and each layer's attempts become the next layer's requests, so they multiply:
 
 ```
 attempts at pricing per invoice = (1 + RETRIES_edge) x (1 + RETRIES_orders) = 4 x 4 = 16
 ```
 
-Measured: 5/s at the edge, `x4.0` at edge, `x4.0` at orders, **80/s at pricing**. And because the timeouts are the same at every layer, when `edge` gives up on `orders` after 3s, `orders` keeps going: it's still working through its own 4 attempts for a caller who has left. Nobody cancels anything.
+The measured numbers match: 5/s coming into edge, `x4.0` at edge, `x4.0` at orders, and 80/s at pricing. The timeouts make it worse. They're the same at every layer, so when `edge` gives up on `orders` after 3s, `orders` is still working through its own 4 attempts for a caller that has already left. Nothing cancels that work.
 
 **Why it doesn't recover: metastability.** The system has two stable states at the same 5 invoices/s:
 
 | | Good state | Bad state |
 |---|---|---|
 | Queue wait at pricing | ~0 ms | 1000 / 40/s = **25 s** |
-| vs. caller timeout (3 s) | well under | way over, so **every** answer arrives too late |
+| vs. caller timeout (3 s) | well under | way over, so every answer arrives too late |
 | Attempts per invoice | 1 | 16 |
 | Load on pricing | 5/s (12%) | 80/s (**200%** of capacity) |
 
-In the bad state, every quote is late, so every quote fails. Every failure is retried, so the load stays at 2x capacity. That keeps the queue full, which keeps every quote late. The loop sustains itself. The slowdown only **pushed** the system into the bad state. Removing the slowdown doesn't push it back, because the load that holds it there is 100% self-generated.
+In the bad state, every quote is late, so every quote fails and gets retried. The retries hold the load at 2x capacity, which keeps the queue full, which keeps every quote late. The slowdown pushed the system into that loop, but the loop doesn't need the slowdown to keep going. The system is generating the extra load itself, so removing the original fault doesn't get it out.
 
-To escape, the queue has to drain below 3s worth of work (120 requests), which requires load below 40/s, which requires requests to succeed. **Shedding load is the only way out**: drop the queue (restart), stop the clients, or stop amplifying.
+To escape, the queue has to drain below 3s worth of work (120 requests), which requires load below 40/s, which requires requests to succeed. The only way out is to shed load: drop the queue (restart), stop the clients, or stop amplifying.
 
-> **Honest note: queue size decides whether this is metastable.** With `MAX_QUEUE=200` (5s of backlog) we saw the system recover on its own about 10s after the fault was removed. The backlog drained before the retry load rebuilt, because retries that wait on a 3s timeout ramp up more slowly than fast `503`s do. With 1,000 (25s of backlog) it never recovered. Large queues feel safe ("we never drop a request!"). In practice, they turn a 1-minute blip into an outage that lasts until someone restarts the service. Try it: `kubectl -n lab-10 set env deploy/pricing MAX_QUEUE=200`, then repeat the trigger.
+> **Queue size decides whether this is metastable.** With `MAX_QUEUE=200` (5s of backlog) we saw the system recover on its own about 10s after the fault was removed. The backlog drained before the retry load rebuilt, because retries that wait on a 3s timeout ramp up more slowly than fast `503`s do. With 1,000 (25s of backlog) it never recovered. A large queue feels safe because you never drop a request, but here it turns a 1-minute blip into an outage that lasts until someone restarts the service. To see the difference, run `kubectl -n lab-10 set env deploy/pricing MAX_QUEUE=200`, then repeat the trigger.
 
 ## Fix it
 
@@ -182,18 +180,18 @@ kubectl apply -f labs/10-retry-storm/fixed.yaml
 kubectl -n lab-10 rollout status deploy/orders
 ```
 
-Same code. The fix only changes flags:
+The code is the same. The fix only changes flags:
 
 | | Broken | Fixed | Why |
 |---|---|---|---|
-| edge `RETRIES` | 3 | **0** | Retry at **one** layer only, the one closest to the failing dependency. Otherwise layers multiply. |
-| edge `TIMEOUT_MS` | 3000 | 2000 | The outermost caller has the **longest** timeout... |
-| orders `TIMEOUT_MS` | 3000 | **500** | ...and each layer down is **shorter** than its caller's, so it gives up (and maybe retries) while the caller is still listening. |
-| orders `BACKOFF_MS` | 0 | 100 | Exponential backoff with full jitter: sleep `random(0, 100ms x 2^attempt)`. Spreads retries out instead of firing them all at once. |
+| edge `RETRIES` | 3 | **0** | Retry at one layer only, the one closest to the failing dependency. Otherwise the layers multiply. |
+| edge `TIMEOUT_MS` | 3000 | 2000 | The outermost caller has the longest timeout... |
+| orders `TIMEOUT_MS` | 3000 | **500** | ...and each layer down has a shorter one than its caller, so it gives up (and maybe retries) while the caller is still listening. |
+| orders `BACKOFF_MS` | 0 | 100 | Exponential backoff with full jitter: sleep `random(0, 100ms x 2^attempt)`. This spreads retries out instead of firing them all at once. |
 | orders `RETRY_BUDGET` | unlimited | **0.1** | Retries are capped at ~10% of requests. Load can grow by at most 1.1x, never 16x. |
-| orders `CIRCUIT_BREAKER` | off | **on** | After ≥50% of the last 10s of calls fail (min 10 calls), stop calling pricing for 5s. Then let **one** probe through. |
+| orders `CIRCUIT_BREAKER` | off | **on** | After ≥50% of the last 10s of calls fail (min 10 calls), stop calling pricing for 5s. Then let one probe through. |
 | orders `FALLBACK` | off | **on** | While the breaker is open, return the last good price with `"degraded": true` instead of an error. |
-| pricing `MAX_QUEUE` | 1000 | **20** | Bounded queue = at most 0.5s of backlog. A fast `503` beats a 25-second wait. |
+| pricing `MAX_QUEUE` | 1000 | **20** | A bounded queue holds at most 0.5s of backlog. A fast `503` is better than a 25-second wait. |
 
 The breaker in `tier.py`:
 
@@ -218,7 +216,7 @@ def record(self, ok, kind):
             self._move("OPEN")
 ```
 
-And the retry loop around it: budget first, then backoff, then the breaker check, then the call:
+The retry loop around it checks the budget first, then backs off, then checks the breaker, and then makes the call:
 
 ```python
 for attempt in range(RETRIES + 1):
@@ -252,7 +250,7 @@ Run the same trigger again (`slow_ms=450`, wait 60s, `slow_ms=0`) and watch `ord
 02:33:08 orders   rps_in=   5.0  calls_out=   5.0/s  (x1.0)  ...  ok=  5.0/s  fallback=  0.0/s  breaker=CLOSED
 ```
 
-The retry budget kicks in first (`budget_denied`), then the breaker opens about 5 seconds into the incident. Pricing load drops from 5/s to **0.2/s** (one probe every 5s), so pricing never builds a backlog. While the fault is active the breaker **flaps**: a probe that happens to land in an empty queue succeeds, the breaker closes, real traffic comes back, and it reopens two seconds later. This is normal and harmless, since each flap costs about 10 calls, not a storm.
+The retry budget kicks in first (`budget_denied`), then the breaker opens about 5 seconds into the incident. Pricing load drops from 5/s to **0.2/s** (one probe every 5s), so pricing never builds a backlog. While the fault is active, the breaker flaps. A probe that happens to land in an empty queue succeeds, the breaker closes, real traffic comes back, and it reopens two seconds later. That's normal and harmless, since each flap only costs about 10 calls.
 
 Customers during the incident:
 
@@ -275,14 +273,14 @@ Customers during the incident:
 
 ## Takeaways
 
-- **Retries multiply across layers.** N layers each retrying R times = (R+1)^N load at the bottom. Retry at one layer, with a budget.
-- **Timeouts must shrink as you go down the stack.** If the caller gives up first, every bit of work below it is wasted, and the retries pile more on top.
-- **Immediate retries are a load test aimed at your weakest service.** Use exponential backoff **with jitter**.
-- **Metastable failures outlive their trigger.** If removing the cause doesn't fix it, look for self-sustaining load: retries, queues full of abandoned work, clients reconnecting.
-- **"Restart fixed it" is a symptom, not a fix.** It worked because it shed load. Next time, find out what was holding the system in the bad state.
-- **Unbounded (or huge) queues turn slowness into outages.** A bounded queue plus a fast `503` keeps latency inside your callers' timeouts.
-- **A circuit breaker plus a fallback turns "everything is down" into "everything is a bit stale."** And it gives the dependency room to recover.
-- **CPU is the wrong signal here.** Pricing was at 99% *worker* utilization and ~0 CPU. Measure queue depth and queue wait.
+- Retries multiply across layers. If N layers each retry R times, the bottom sees (R+1)^N times the load. Retry at one layer, with a budget.
+- Timeouts should get shorter as you go down the stack. If the caller gives up first, all the work below it is wasted, and the retries add more on top.
+- Immediate retries pile load onto a service that's already struggling. Use exponential backoff **with jitter**.
+- A metastable failure outlives its trigger. If removing the cause doesn't fix things, look for load that sustains itself: retries, queues full of abandoned work, clients reconnecting.
+- If a restart fixed it, it probably worked by shedding load. You still need to find out what was holding the system in the bad state.
+- Unbounded (or huge) queues turn slowness into outages. A bounded queue with a fast `503` keeps latency inside your callers' timeouts.
+- With a circuit breaker and a fallback, customers get slightly stale prices instead of errors, and the dependency gets room to recover.
+- CPU is the wrong signal for this kind of failure. Pricing was at 99% *worker* utilization and ~0 CPU, so measure queue depth and queue wait.
 
 ## Clean up
 

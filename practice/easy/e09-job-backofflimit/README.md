@@ -6,7 +6,7 @@
 
 ## The story
 
-Every night a Job imports the latest utility tariffs (rates per kWh) so tomorrow's invoices are priced correctly. This morning, invoices for every Lakeshore Electric site are priced at the old rate. Nobody got paged: a failed Job doesn't page anyone unless you set that up, and the pods aren't crash-looping. They just stopped.
+Every night a Job imports the latest utility tariffs (rates per kWh) so tomorrow's invoices are priced correctly. This morning, invoices for every Lakeshore Electric site are priced at the old rate. Nobody got paged, because a failed Job doesn't page anyone unless you set that up. The pods aren't crash-looping either. They just stopped.
 
 ## Break it
 
@@ -38,7 +38,7 @@ pod/tariff-import-ppx4r   0/1     Error    0          54s
 pod/tariff-import-wk26g   0/1     Error    0          65s
 ```
 
-Three pods: the first try plus `backoffLimit: 2` retries. With `restartPolicy: Never`, every retry is a **new pod**, and the failed ones stay around so you can read their logs. (With `OnFailure`, the same pod restarts in place and older logs are gone.) Look at the AGE gaps: ~10s, then ~20s. Retries back off exponentially.
+There are three pods: the first try plus `backoffLimit: 2` retries. With `restartPolicy: Never`, every retry is a **new pod**, and the failed ones stay around so you can read their logs. (With `OnFailure`, the same pod restarts in place and older logs are gone.) The AGE gaps are ~10s, then ~20s, because retries back off exponentially.
 
 `describe job`:
 
@@ -52,7 +52,7 @@ Events:
   Warning  BackoffLimitExceeded  37s   job-controller  Job has reached the specified backoff limit
 ```
 
-`BackoffLimitExceeded` tells you **that** it gave up, not **why**. The why is in the logs:
+`BackoffLimitExceeded` tells you that it gave up, but not why. For that you need the logs:
 
 ```
 Found 3 pods, using pod/tariff-import-wk26g
@@ -71,12 +71,12 @@ ValueError: could not convert string to float: 'TBD'
       Exit Code:    1
 ```
 
-Exit code 1, reason `Error`: the **app** exited non-zero. Kubernetes didn't kill it (that would be 137). It's a data problem: one row has `TBD` where a rate should be. Retrying a deterministic failure three times only gives you three copies of the same traceback.
+Exit code 1 with reason `Error` means the **app** exited non-zero. Kubernetes didn't kill it (that would be 137). This is a data problem: one row has `TBD` where a rate should be. Retrying won't help when the failure is the same every time, so you end up with three copies of the same traceback.
 </details>
 
 ## Fix it
 
-The data is fixed in `fixed.yaml`. First, try just applying it:
+The data is fixed in `fixed.yaml`. First, see what happens if you just apply it:
 
 ```bash
 kubectl apply -f practice/easy/e09-job-backofflimit/fixed.yaml
@@ -90,7 +90,7 @@ NAME            STATUS   COMPLETIONS   DURATION   AGE
 tariff-import   Failed   0/1           73s        73s
 ```
 
-`configured`, and still `Failed`. **A finished Job never runs again.** Apply only updated the fields it's allowed to change (the ConfigMap, and `ttlSecondsAfterFinished` on the Job). The pod template of a Job is immutable. To rerun, delete it and create it again:
+It says `configured`, and the Job is still `Failed`. **A finished Job never runs again.** Apply only updated the fields it's allowed to change (the ConfigMap, and `ttlSecondsAfterFinished` on the Job). The pod template of a Job is immutable, so to rerun it you have to delete it and create it again:
 
 ```bash
 kubectl delete job tariff-import -n practice-e09
@@ -109,15 +109,15 @@ tariff-import: loading /app/tariffs.csv
 tariff-import: imported 4 tariffs
 ```
 
-`fixed.yaml` also sets `ttlSecondsAfterFinished: 600`. Ten minutes after the Job finishes (succeeded **or** failed), Kubernetes deletes the Job and its pods. Without it, finished Jobs pile up forever. CronJobs handle this with `successfulJobsHistoryLimit` / `failedJobsHistoryLimit` instead. Set the TTL long enough that someone can still read the logs of a failed run.
+`fixed.yaml` also sets `ttlSecondsAfterFinished: 600`. Ten minutes after the Job finishes (succeeded **or** failed), Kubernetes deletes the Job and its pods. Without it, finished Jobs pile up forever. CronJobs handle this with `successfulJobsHistoryLimit` / `failedJobsHistoryLimit` instead. Make the TTL long enough that someone can still read the logs of a failed run.
 
 ## Takeaways
 
-- `kubectl get jobs` → `describe job` (how many tries, did it give up) → `logs job/<name>` (why). `BackoffLimitExceeded` is the symptom. The logs have the cause.
-- `backoffLimit` counts **retries**: N means N+1 attempts, with exponential backoff (10s, 20s, 40s, …) between them.
+- Start with `kubectl get jobs`, then use `describe job` to see how many tries it made and whether it gave up, and `logs job/<name>` to see why. `BackoffLimitExceeded` is only the symptom.
+- `backoffLimit` counts retries, so N means N+1 attempts, with exponential backoff (10s, 20s, 40s, …) between them.
 - `restartPolicy: Never` keeps each failed pod and its logs. `OnFailure` reuses one pod and keeps less history.
-- A Failed (or Complete) Job is done. Re-applying won't rerun it. Delete and recreate it, or create a new one with a new name.
-- `ttlSecondsAfterFinished` cleans up after itself, so pick a TTL that leaves time to debug.
+- Once a Job is Failed (or Complete), re-applying won't rerun it. Delete and recreate it, or create a new one with a new name.
+- `ttlSecondsAfterFinished` cleans up finished Jobs for you. Pick a TTL that leaves time to debug.
 
 ## Clean up
 

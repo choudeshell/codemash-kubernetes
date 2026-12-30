@@ -8,7 +8,7 @@
 
 The usage-forecast service predicts next month's energy spend for every site. Someone right-sized the namespace from a dashboard snapshot taken at 3am, when the service was idle, and set the CPU limit to `20m`. "It only uses 5 millicores, 20 is generous."
 
-Now it restarts constantly. It isn't OOM, and the app logs no exceptions. The service is alive the whole time, but the kernel only lets it run 2ms out of every 100ms, so it can't answer the health check within the one second it's given.
+Now it restarts constantly, with no OOM kill and no exceptions in the logs. The service is alive the whole time. But the kernel only lets it run for 2ms out of every 100ms, so it can't answer the health check within the one second it's given.
 
 ## Break it
 
@@ -43,9 +43,9 @@ Events:
   Normal   Killing    7s (x2 over 57s)  kubelet  Container forecast failed liveness probe, will be restarted
 ```
 
-`137` + `Reason: Error` + a `Killing ... failed liveness probe` event = the **kubelet** killed it (Lab 02), not the kernel's OOM killer (Lab 04). But this time the probe error is a **timeout**, not `connection refused`. Something is listening. It's just too slow to answer.
+`137` + `Reason: Error` + a `Killing ... failed liveness probe` event means the kubelet killed it (Lab 02), not the kernel's OOM killer (Lab 04). The difference from Lab 02 is that the probe error is a timeout instead of `connection refused`, so something is listening but it's too slow to answer.
 
-The app's own logs agree. It *did* answer, only too late:
+The app's own logs back that up. It did answer, just too late:
 
 ```
 02:39:52 usage-forecast listening on :8080, starting forecast engine
@@ -57,14 +57,14 @@ The app's own logs agree. It *did* answer, only too late:
 02:40:28 WARN /healthz caller hung up before we answered
 ```
 
-`top` is pinned at the limit. CPU usage that sits flat at exactly the limit means **throttled**, not idle:
+`top` shows CPU sitting right at the limit. The number looks small, but usage that stays flat at the limit means the app is being throttled, not that it's idle:
 
 ```
 NAME                              CPU(cores)   MEMORY(bytes)
 usage-forecast-57d8bcd68b-r5hmw   21m          75Mi
 ```
 
-The kernel's own accounting, from inside the container (cgroup v2):
+You can confirm it with the kernel's own numbers, from inside the container (cgroup v2):
 
 ```
 2000 100000              <- cpu.max: 2000µs of CPU per 100000µs period = 20m
@@ -73,7 +73,7 @@ nr_throttled 25          <- throttled in 25 of 26 scheduling periods
 throttled_usec 2336891   <- 2.3 seconds spent frozen, waiting for the next period
 ```
 
-A health check that takes ~40ms of CPU on an idle core takes **2+ seconds** of wall time when the process gets 2ms of CPU per 100ms and shares it with the forecasting thread. The default `timeoutSeconds: 1` loses that race every time.
+A health check that takes ~40ms of CPU on an idle core takes **2+ seconds** of wall time when the process gets 2ms of CPU per 100ms and shares it with the forecasting thread. That's well past the default `timeoutSeconds: 1`.
 </details>
 
 ## Fix it
@@ -96,18 +96,22 @@ usage-forecast-857bc64688-x6x6q   260m         75Mi
 max 100000               <- no CPU limit: no throttling
 ```
 
-The app actually needs ~260m. The "right-sizing" was off by 13x.
+The app actually needs ~260m, so the "right-sized" limit was off by 13x.
 </details>
 
-The fix does three things: **keeps a CPU request** sized from real usage (250m, so the scheduler reserves it and the app is guaranteed that share under contention), **removes the CPU limit** (so the app can use idle CPU instead of being frozen), and gives liveness a **5s timeout** so a busy moment isn't treated as death.
+The fix does three things:
+
+- It keeps a CPU request, sized from real usage. At 250m, the scheduler reserves it and the app is guaranteed that share under contention.
+- It removes the CPU limit, so the app can use idle CPU instead of being frozen.
+- It gives liveness a 5s timeout, so a busy moment doesn't get the container killed.
 
 ## Takeaways
 
-- **CPU over limit = throttled, not killed.** The kill comes indirectly, from a liveness probe that times out because the process is frozen.
-- `context deadline exceeded` / `Client.Timeout` in a probe failure = **listening but slow**. `connection refused` = nothing listening. Different causes, different fixes.
-- `kubectl top` flat at exactly the limit is a red flag. Confirm with `nr_throttled` in `/sys/fs/cgroup/cpu.stat`.
-- Many teams set CPU **requests** but no CPU **limits** for latency-sensitive services. Memory limits stay: memory can't be throttled, only killed.
-- Size from load, not from idle. Probe timeouts should tolerate your worst normal moment (GC, a burst, a noisy neighbor), not your best.
+- Hitting a CPU limit gets a container throttled, not killed. The kill here is indirect: the liveness probe times out because the process is frozen.
+- In a probe failure, `context deadline exceeded` or `Client.Timeout` means the app is listening but slow, and `connection refused` means nothing is listening. They need different fixes.
+- If `kubectl top` is flat at exactly the limit, suspect throttling. Confirm with `nr_throttled` in `/sys/fs/cgroup/cpu.stat`.
+- Many teams set CPU requests but no CPU limits for latency-sensitive services. Keep the memory limits, though. Memory can't be throttled, so the only way to enforce a limit is to kill the container.
+- Size from usage under load, not at idle. Set probe timeouts to tolerate the worst moments you'd consider normal, like GC, a burst of traffic, or a noisy neighbor.
 
 ## Clean up
 

@@ -6,7 +6,7 @@
 
 ## The story
 
-The platform team rolled out per-team ResourceQuotas over the weekend. Monday morning the invoice PDF renderer deploys "successfully" (`deployment.apps/invoice-render created`), and month-end invoices stop going out. There's no CrashLoopBackOff to chase and no Pending pod to describe. There's nothing at all.
+The platform team rolled out per-team ResourceQuotas over the weekend. On Monday morning the invoice PDF renderer deploys "successfully" (`deployment.apps/invoice-render created`), and month-end invoices stop going out. There's no CrashLoopBackOff to chase and no Pending pod to describe, because there are no pods.
 
 ## Break it
 
@@ -36,9 +36,9 @@ NAME                                        DESIRED   CURRENT   READY   AGE
 replicaset.apps/invoice-render-578b8bd7c9   3         0         0       8s
 ```
 
-`DESIRED 3, CURRENT 0`. The ReplicaSet wants pods and can't make any. `kubectl get pods` → `No resources found in practice-e07 namespace.`
+With `DESIRED 3, CURRENT 0`, the ReplicaSet wants pods and can't make any. `kubectl get pods` → `No resources found in practice-e07 namespace.`
 
-The chain is Deployment → ReplicaSet → Pods, and the ReplicaSet is the one calling the API to create pods. **When pod creation is rejected, the error lands on the ReplicaSet**, not on a pod (there isn't one) and not on the Deployment's events:
+The chain is Deployment → ReplicaSet → Pods, and the ReplicaSet is the one calling the API to create pods. So **when pod creation is rejected, the error lands on the ReplicaSet**. It can't land on a pod, since there isn't one, and it doesn't show up in the Deployment's events:
 
 ```
 Events:
@@ -64,7 +64,7 @@ pods             0     6
 requests.memory  0     256Mi
 ```
 
-**A quota on `requests.X` or `limits.X` makes that field mandatory for every pod in the namespace.** The quota can't count what a pod doesn't declare, so it rejects the pod. (A LimitRange with defaults is the usual companion that fills these in for you. See exercise M04.)
+A quota on `requests.X` or `limits.X` makes that field mandatory for every pod in the namespace. The quota can't count what a pod doesn't declare, so it rejects the pod. (A LimitRange with defaults is the usual companion that fills these in for you. See exercise M04.)
 </details>
 
 ## Investigate: stage 2
@@ -102,9 +102,9 @@ requests.memory  128Mi  256Mi
 Warning   FailedCreate   replicaset/invoice-render-6b8f94559b   Error creating: pods "invoice-render-6b8f94559b-nhcpd" is forbidden: exceeded quota: team-billing-quota, requested: limits.memory=256Mi, used: limits.memory=512Mi, limited: limits.memory=512Mi
 ```
 
-3 × 256Mi = 768Mi, and the quota allows 512Mi in total. Two pods fit and the third is refused. `requested / used / limited` gives you the arithmetic directly.
+3 × 256Mi = 768Mi, and the quota allows 512Mi in total, so two pods fit and the third is refused. The `requested / used / limited` part of the message has the numbers you need.
 
-Note what quota counts: **declared requests and limits, not actual usage.** These pods use a few MiB each. That doesn't matter.
+Quota counts **declared requests and limits, not actual usage.** These pods only use a few MiB each, but that makes no difference here.
 </details>
 
 ## Fix it
@@ -123,15 +123,15 @@ pods             3      6
 requests.memory  96Mi   256Mi
 ```
 
-3 × 128Mi = 384Mi fits. Look at the `strategy: Recreate` in `fixed.yaml`: it's there because **the first version of this fix didn't work.** With the default RollingUpdate, the rollout hung at `0 out of 3 new replicas have been updated` forever. The quota was full (512/512Mi), and a rolling update creates a new pod *before* it removes an old one, so the new pod hit the same `exceeded quota`. Even `maxSurge: 0` didn't help, because only 2 of 3 old pods existed, which already used up the allowed unavailability. `Recreate` stops the old pods first and frees the quota. For a batch renderer that brief gap is acceptable. For a user-facing service, leave headroom in the quota for one surge pod instead.
+3 × 128Mi = 384Mi fits. You'll also see `strategy: Recreate` in `fixed.yaml`. It's there because the first version of this fix didn't work. With the default RollingUpdate, the rollout hung at `0 out of 3 new replicas have been updated` forever. The quota was full (512/512Mi), and a rolling update creates a new pod *before* it removes an old one, so the new pod hit the same `exceeded quota`. Even `maxSurge: 0` didn't help, because only 2 of 3 old pods existed, which already used up the allowed unavailability. `Recreate` stops the old pods first and frees the quota. That brief gap is acceptable for a batch renderer. For a user-facing service, leave headroom in the quota for one surge pod instead.
 
 ## Takeaways
 
-- **Deployment says 0/N and there are no pods? Describe the ReplicaSet.** Admission rejections (quota, LimitRange, Pod Security, webhooks) land as `FailedCreate` events there.
+- If a Deployment says 0/N and there are no pods, describe the ReplicaSet. Admission rejections (quota, LimitRange, Pod Security, webhooks) land there as `FailedCreate` events.
 - A ResourceQuota on `requests.*`/`limits.*` makes those fields **required** for every pod in the namespace.
 - Quota counts declared values, not real usage. `kubectl describe quota` shows used vs hard.
-- Rolling updates need quota headroom for the surge pod. A namespace at 100% quota can't roll out anything.
-- `exceeded quota … requested / used / limited` gives you all three numbers, so do the math.
+- Rolling updates need quota headroom for the surge pod, so a namespace at 100% quota can't roll out anything.
+- `exceeded quota … requested / used / limited` gives you all three numbers, so you can do the math.
 
 ## Clean up
 

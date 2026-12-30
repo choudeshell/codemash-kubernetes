@@ -2,15 +2,15 @@
 
 **Difficulty:** Extreme · **Time:** ~45 min · **Concepts:** readiness vs liveness semantics, dependency health checks, correlated failure, EndpointSlices, CrashLoopBackOff, restart stampede, graceful degradation, startupProbe
 
-> **Signature:** the database blips, and **every API pod goes `0/1` at the same moment**. The Service has **zero ready endpoints**, so even routes that never touch the database return `connection refused`. With liveness on the same check, `RESTARTS` climbs **in lockstep on every pod** (1, 2, 3, then `CrashLoopBackOff`). When the database comes back, all pods start at once and hit it together: `peak_concurrent=30/30`, `rejected=15.5/s`.
+> **Signature:** the database blips, and every API pod goes `0/1` at the same moment. The Service has zero ready endpoints, so even routes that never touch the database return `connection refused`. With liveness on the same check, `RESTARTS` climbs in lockstep on every pod (1, 2, 3, then `CrashLoopBackOff`). When the database comes back, all pods start at once and hit it together: `peak_concurrent=30/30`, `rejected=15.5/s`.
 
 ## The story
 
-`ledger-db` (invoices and meter reads) gets a 75-second failover during the month-end bill run. Annoying, expected, and covered by the SLO: invoice pages should fail for about a minute.
+`ledger-db` (invoices and meter reads) gets a 75-second failover during the month-end bill run. It's annoying, but it's expected and covered by the SLO. Invoice pages should fail for about a minute.
 
-Instead the **whole billing portal** goes down, including the tariff sheet, which is static data compiled into the API. The status page says "API: down." The API team swears nothing changed. When the database comes back, the API stays down a bit longer, then every pod restarts at once and gives the freshly restarted, cold database a hammering.
+Instead, the whole billing portal goes down, including the tariff sheet, which is static data compiled into the API. The status page says "API: down," and the API team swears nothing changed. When the database comes back, the API stays down a bit longer. Then every pod restarts at once and hammers a database that has only just restarted and is still cold.
 
-Someone wrote a good-faith health check: "the API is healthy if it can reach its database." Then they used it for **both** probes.
+It comes down to a well-meant health check. Someone decided that "the API is healthy if it can reach its database," and then used that check for both probes.
 
 ## The system
 
@@ -22,13 +22,13 @@ Someone wrote a good-faith health check: "the API is healthy if it can reach its
                                                      40s cold cache (200ms/query)
 ```
 
-The API has three health endpoints. **Which one each probe uses is a Deployment setting, not code:**
+The API has three health endpoints. Which one each probe uses is set in the Deployment, not in the code:
 
 | Endpoint | What it checks |
 |---|---|
-| `/health` | **Deep:** runs a query against ledger-db (1s timeout). 503 if that fails. |
-| `/ready` | **Local:** "I'm started and my cache is warm (or warmup has had 10s)." Never calls the db. |
-| `/livez` | **Trivial:** "my HTTP loop is running." |
+| `/health` | Deep: runs a query against ledger-db (1s timeout). 503 if that fails. |
+| `/ready` | Local: "I'm started and my cache is warm (or warmup has had 10s)." Never calls the db. |
+| `/livez` | Trivial: "my HTTP loop is running." |
 
 `app.yaml` (broken) wires both `readinessProbe` and `livenessProbe` to `/health`.
 
@@ -53,11 +53,11 @@ kubectl -n practice-x03 logs -f deploy/loadgen
 loadgen  /tariffs ok=100.0%   /invoice ok=100.0% (stale= 0.0/s)   connection_refused= 0.0/s
 ```
 
-> On first apply you may see a few seconds of `/invoice` errors and a warmup retry or two. ledger-db starts cold, and all 4 API pods warm against it at once. That's a small preview of the main event.
+> On first apply you may see a few seconds of `/invoice` errors and a warmup retry or two. ledger-db starts cold, and all 4 API pods warm against it at once. It's a small preview of what you're about to cause.
 
 ## Break it
 
-Take the database away for **75 seconds**, then bring it back:
+Take the database away for 75 seconds, then bring it back:
 
 ```bash
 kubectl -n practice-x03 scale deploy/ledger-db --replicas=0
@@ -65,7 +65,7 @@ kubectl -n practice-x03 scale deploy/ledger-db --replicas=0
 kubectl -n practice-x03 scale deploy/ledger-db --replicas=1
 ```
 
-Have these running in separate terminals **before** you scale down:
+Before you scale down, have these running in separate terminals:
 
 ```bash
 kubectl -n practice-x03 logs -f deploy/loadgen
@@ -92,9 +92,9 @@ kubectl -n practice-x03 logs -l app=api --prefix --tail=5
 <details>
 <summary>What you should find</summary>
 
-Captured with the database down from **02:41:53** to **02:43:08**. ledger-db was Ready again at **02:43:18** (5s WAL replay).
+In this capture, the database was down from 02:41:53 to 02:43:08, and ledger-db was Ready again at 02:43:18 (5s WAL replay).
 
-**Customers.** Invoices fail immediately, which is expected. About 15 seconds later, **tariffs fail too**:
+**What customers see.** Invoices fail immediately, which is expected. About 15 seconds later, tariffs fail too:
 
 ```
 02:41:53 loadgen  /tariffs ok=100.0%   /invoice ok=100.0%  connection_refused= 0.0/s
@@ -122,9 +122,9 @@ Captured with the database down from **02:41:53** to **02:43:08**. ledger-db was
 02:43:31 api_ready_endpoints=4  db=[1/1/Running]  api=[1/1/Running/r4 1/1/Running/r4 1/1/Running/r4 1/1/Running/r4]
 ```
 
-- **Readiness:** all 4 pods fail their readiness check within the same ~4 seconds, because they share the same failing dependency. **Ready endpoints: 0.** The Service has nothing to send traffic to, so kube-proxy rejects the connection: `connection refused`, even for `/tariffs`.
-- **Liveness:** the kubelet sees `/health` fail 3 times, concludes the process is broken, and **restarts it**. It does this on all 4 pods, 4 times each, in lockstep. Restarting can't fix a database outage, so every restart is wasted.
-- **CrashLoopBackOff:** after repeated restarts the kubelet waits longer before each one (10s, 20s, 40s...). When ledger-db came back at 02:43:18, all 4 API pods were **sitting in back-off** and stayed down for another ~10s. The outage now lasts longer than the database outage.
+- **Readiness:** all 4 pods fail their readiness check within the same ~4 seconds, because they share the same failing dependency. That leaves 0 ready endpoints. The Service has nothing to send traffic to, so kube-proxy rejects the connection and you get `connection refused`, even for `/tariffs`.
+- **Liveness:** the kubelet sees `/health` fail 3 times, concludes the process is broken, and restarts it. It does this on all 4 pods, 4 times each, in lockstep. None of those restarts help, because restarting the API can't fix a database outage.
+- **CrashLoopBackOff:** after repeated restarts the kubelet waits longer before each one (10s, 20s, 40s...). When ledger-db came back at 02:43:18, all 4 API pods were sitting in back-off and stayed down for another ~10s, so the API outage outlasted the database outage.
 
 Events:
 
@@ -154,18 +154,18 @@ Normal   Killing    pod/api-...-fc5qq  Container api failed liveness probe, will
 02:43:33 api[wvwjp] cache warm after 2 attempt(s), 8s after start
 ```
 
-Connection limit maxed out, 15 rejections/s, and queries take 1.0 to 1.5s: ~7x slower than a cold query alone (200ms), ~25x slower than a warm one (50ms). Here the database survived: 4 pods x 10 is only slightly above its 30-connection limit. With 40 pods it wouldn't.
+The connection limit is maxed out, there are 15 rejections/s, and queries take 1.0 to 1.5s. That's ~7x slower than a cold query alone (200ms), ~25x slower than a warm one (50ms). The database survived here because 4 pods x 10 is only slightly above its 30-connection limit. With 40 pods it wouldn't.
 
 **With a 30s outage instead of 75s** (we measured that too): same total outage of `/tariffs` (26s at 0%), 2 lockstep restarts per pod, no `CrashLoopBackOff` yet, and the same `30/30, rejected=7/s` burst on recovery. The longer the dependency is down, the more restarts pile up and the longer back-off adds to the outage.
 </details>
 
 ## Why it happens
 
-**Readiness** answers: *"should this pod get traffic right now?"* If the answer is "no" for **every** pod at once, Kubernetes does exactly what you asked: it removes **every** pod from the Service. A shared dependency makes all pods fail together, so a deep readiness check turns *"the database is down"* into *"the API does not exist."* Routes that don't need the database go down with it. That's a self-inflicted outage.
+**Readiness** answers the question "should this pod get traffic right now?" If the answer is "no" for every pod at once, Kubernetes does what you asked and removes every pod from the Service. A shared dependency makes all the pods fail together, so with a deep readiness check, a database outage takes the entire API out of service. Routes that don't need the database go down for no good reason.
 
-**Liveness** answers: *"is this process broken in a way only a restart can fix?"* A database outage is not that. Restarting doesn't fix the database. It throws away warm caches and connection pools, and adds `CrashLoopBackOff` delays **after** the database recovers.
+**Liveness** answers a different question: "is this process broken in a way only a restart can fix?" A database outage doesn't qualify. Restarting the API does nothing for the database, throws away warm caches and connection pools, and adds `CrashLoopBackOff` delays after the database recovers.
 
-**Correlation is the multiplier.** Each pod, by itself, behaves reasonably. But all pods watch the same dependency with the same probe timings, so they fail together, restart together, back off together, and come back together. Together, the "recovering" pods are a thundering herd aimed at the dependency at its weakest moment (just restarted, cold cache, connection pool empty).
+**Correlation** is what makes it so much worse. Each pod behaves reasonably on its own, but all of them watch the same dependency with the same probe timings, so they fail together, restart together, back off together, and come back together. The "recovering" pods become a thundering herd that hits the dependency at its weakest moment (just restarted, cold cache, connection pool empty).
 
 ```
 db outage 75s  →  API outage ~80s   (readiness: all endpoints removed)
@@ -181,7 +181,7 @@ kubectl apply -f practice/extreme/x03-health-cascade/fixed.yaml
 kubectl -n practice-x03 rollout status deploy/api
 ```
 
-`fixed.yaml` changes **the probes** and four flags. The application code is the same:
+`fixed.yaml` changes the probes and four flags. The application code is the same:
 
 ```yaml
 startupProbe:                      # warmup gets its own budget (up to 30s)
@@ -198,7 +198,7 @@ livenessProbe:                     # trivial: is the process responsive at all?
   failureThreshold: 3
 ```
 
-And the graceful-degradation path in `api.py`, which fails fast or serves cached data **per route** instead of failing the whole pod:
+The graceful degradation happens in `api.py`, which fails fast or serves cached data per route instead of failing the whole pod:
 
 ```python
 if path == "/tariffs":                                  # no database involved
@@ -237,7 +237,7 @@ Database down from 02:53:15 to 02:54:30:
 02:54:45 api_ready_endpoints=4  db=[1/1/Running]  api=[1/1/Running/r0 ...]
 ```
 
-All 4 endpoints stay Ready the whole time, with **0 restarts**. Every invoice request was served from the in-process cache (`stale`), because by then the cache held all 40 invoice IDs the loadgen asks for. In our first fixed run (30s outage, colder cache) `/invoice` ran at **83 to 95%**: the uncached IDs got a fast 503, while `/tariffs` stayed at 100%.
+All 4 endpoints stay Ready the whole time, with 0 restarts. Every invoice request was served from the in-process cache (`stale`), because by then the cache held all 40 invoice IDs the loadgen asks for. In our first fixed run (30s outage, colder cache) `/invoice` ran at 83 to 95%: the uncached IDs got a fast 503, while `/tariffs` stayed at 100%.
 
 ledger-db on recovery sees normal traffic, with no herd:
 
@@ -260,12 +260,12 @@ ledger-db on recovery sees normal traffic, with no herd:
 
 ## Takeaways
 
-- **Readiness = "can I serve?" judged locally.** Never make every pod's readiness depend on the same external thing. If a shared dependency fails, all pods go unready together and the Service disappears.
-- **Liveness = "am I wedged?"** Keep it trivial and in-process. A liveness probe that checks a dependency is a "restart everything when the database blips" button.
-- **Degrade per route, not per pod.** Return 503 (fast) or cached data only on the routes that need the dependency, and keep serving the rest.
-- **Probes on many pods are a distributed system.** Same probe + same dependency + same timings = correlated failure, correlated restarts, correlated reconnects.
-- **Recovery is a load spike.** A dependency is weakest right after it comes back (cold cache, empty pools). Stagger and jitter warmups and reconnects. Use `startupProbe` to give warmup its own time budget so liveness doesn't have to be loose.
-- **`connection refused` to a ClusterIP** means no ready endpoints. Check `get endpointslices` before you look at the app (see Lab 06).
+- Readiness should answer "can I serve?" using only what the pod knows locally. Never make every pod's readiness depend on the same external thing. If a shared dependency fails, all pods go unready together and the Service disappears.
+- Liveness should answer "am I wedged?" Keep it trivial and in-process. If it checks a dependency, every pod will restart whenever that dependency blips.
+- Degrade per route rather than per pod. Return 503 (fast) or cached data only on the routes that need the dependency, and keep serving the rest.
+- Think about how probes behave across all your pods, not just one. When they share the same probe, dependency, and timings, they'll fail, restart, and reconnect together.
+- Expect a load spike during recovery. A dependency is weakest right after it comes back (cold cache, empty pools). Stagger and jitter warmups and reconnects. Use `startupProbe` to give warmup its own time budget so liveness doesn't have to be loose.
+- `connection refused` to a ClusterIP means there are no ready endpoints. Check `get endpointslices` before you look at the app (see Lab 06).
 
 ## Clean up
 

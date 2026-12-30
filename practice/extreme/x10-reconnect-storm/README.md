@@ -2,15 +2,15 @@
 
 **Difficulty:** Extreme · **Time:** ~45 min · **Concepts:** thundering herd, synchronized retries, metastable failure, event-loop starvation, liveness probes under load, exponential backoff with jitter, admission control, startup probes
 
-> **Signature:** a routine `kubectl rollout restart` of a streaming server, and it **never comes back**. All 180 subscribers reconnect within the same second. The new pod's event loop stalls for up to **14 seconds** doing handshakes, its liveness probe fails, it's restarted, and the herd hits it again: `connected` oscillates **0 → ~40 → 0**, `RESTARTS` climbs to 5 in two minutes, and the pod ends in `CrashLoopBackOff`. The server's `connected=81` while the clients count **0**: it's handshaking with clients who already hung up.
+> **Signature:** after a routine `kubectl rollout restart`, a streaming server never comes back. All 180 subscribers reconnect within the same second. The new pod's event loop stalls for up to 14 seconds doing handshakes, its liveness probe fails, it's restarted, and the same thing happens again. `connected` oscillates 0 → ~40 → 0, `RESTARTS` climbs to 5 in two minutes, and the pod ends in `CrashLoopBackOff`. The server reports `connected=81` while the clients count 0, because it's handshaking with clients who already hung up.
 
 ## The story
 
 `rates-stream` pushes live time-of-use tariff prices to 180 subscribers: the billing engine, the customer portal's "price right now" widget, demand-response controllers. Subscribers keep a TCP stream open all day. They came online gradually over the morning, so the server has never seen more than a few new connections per second.
 
-At 11:00 someone runs a routine `kubectl rollout restart` to pick up a new certificate. The old pod goes away, and 180 subscribers notice in the same second. Each one does what its client library does by default: wait one second and reconnect.
+At 11:00 someone runs a routine `kubectl rollout restart` to pick up a new certificate. The old pod goes away, all 180 subscribers notice in the same second, and each one does what its client library does by default, which is wait one second and reconnect.
 
-The streaming service is down for the rest of the afternoon. Every restart makes it worse. The on-call engineer scales the clients to zero "to give the server a breather," brings them back, and it's fine. The postmortem says "capacity issue" and doubles the CPU limit. It'll happen again with twice as many subscribers.
+The streaming service is down for the rest of the afternoon, and every restart makes it worse. The on-call engineer scales the clients to zero "to give the server a breather," brings them back, and it's fine. The postmortem says "capacity issue" and doubles the CPU limit, which means it'll happen again once there are twice as many subscribers.
 
 ## The system
 
@@ -23,7 +23,7 @@ The streaming service is down for the rest of the afternoon. Every restart makes
                                                      listen backlog 128
 ```
 
-30 ms of CPU per handshake at a 250m limit = **~8 new connections per second**, max. A full reconnect of 180 needs at least 22 seconds of perfect, uninterrupted work.
+At 30 ms of CPU per handshake and a 250m limit, the server can take ~8 new connections per second at most. Reconnecting all 180 needs at least 22 seconds of uninterrupted work.
 
 | Knob | Where | Broken value | What it does |
 |---|---|---|---|
@@ -33,7 +33,7 @@ The streaming service is down for the rest of the afternoon. Every restart makes
 | `RECONNECT` | rates-client | `fixed` | `fixed`: always wait exactly `FIXED_DELAY_S` (1 s). `backoff`: exponential backoff (0.5 s × 2^n, max 30 s) with full jitter. |
 | `HELLO_TIMEOUT_S` | rates-client | `5` | How long a subscriber waits for the server's `HELLO` before giving up and reconnecting. |
 
-Helper: `watch-connected.sh` / `watch-connected.ps1` prints the total connected across all client pods plus the server pod's status every 5 s.
+There's also a helper script. `watch-connected.sh` / `watch-connected.ps1` prints the total connected across all client pods plus the server pod's status every 5 s.
 
 ## Baseline
 
@@ -41,7 +41,7 @@ Helper: `watch-connected.sh` / `watch-connected.ps1` prints the total connected 
 kubectl apply -f practice/extreme/x10-reconnect-storm/app.yaml
 kubectl -n practice-x10 rollout status deploy/rates-stream
 # wait ~40s: the subscribers come online gradually (one every 0.5s per client pod)
-./practice/extreme/x10-reconnect-storm/watch-connected.sh          # Windows: .\exercises\extreme\x10-reconnect-storm\watch-connected.ps1
+./practice/extreme/x10-reconnect-storm/watch-connected.sh          # Windows: .\practice\extreme\x10-reconnect-storm\watch-connected.ps1
 ```
 
 ```
@@ -66,10 +66,10 @@ kubectl -n practice-x10 get events -w --field-selector involvedObject.kind=Pod
 
 ## Investigate
 
-1. A rolling restart is supposed to be zero-downtime. It started the new pod **before** stopping the old one. Why didn't that help?
+1. A rolling restart is supposed to be zero-downtime. It started the new pod before stopping the old one. Why didn't that help?
 2. How many handshakes per second can the server do? How many is it being asked for?
 3. Why does the server report more connected subscribers than the clients do?
-4. What's the **liveness probe** actually measuring here?
+4. What's the liveness probe actually measuring here?
 
 <details>
 <summary>What you should find</summary>
@@ -93,7 +93,7 @@ Captured on the workshop cluster. Restart at 23:45:04. Each line shows: total cl
 23:47:39 clients=0   | 0/1 CrashLoopBackOff 5 | ...                    connect-attempts=16.4/s | connect-failed=65
 ```
 
-An earlier run of the same trigger, for the events:
+These are the events from an earlier run of the same trigger:
 
 ```
 Warning   Unhealthy   pod/rates-stream-...   Readiness probe failed: ... context deadline exceeded (Client.Timeout exceeded while awaiting headers)
@@ -101,20 +101,20 @@ Warning   Unhealthy   pod/rates-stream-...   Liveness probe failed: ... context 
 Normal    Killing     pod/rates-stream-...   Container rates-stream failed liveness probe, will be restarted
 ```
 
-**What to notice:**
+A few things to notice:
 
-- **The server works at full capacity the whole time:** `handshakes=8.2 to 8.4/s`, exactly the 250m / 30 ms ceiling. It isn't broken, it's saturated.
-- **`event-loop-stalled-max` climbs 2 s → 7 s → 10 s → 14 s.** The loop drains the accept queue, and new connections keep arriving while it does, so it never gets back to the top to answer `/healthz` or send price ticks. The kubelet's 1 s probe times out. The liveness probe isn't measuring "is the process dead"; it's measuring "is the process busy."
-- **Server `connected=81` while clients total `0` to `20`.** Subscribers give up after 5 s (`hello-timeout=56`) and reconnect. The server finishes their handshake anyway and adds a dead socket to its list. (`wasted` stays at 0 because the kernel accepts the HELLO write even after the client hung up; the error only surfaces on a later send.) Most of the server's CPU goes to clients who have already left.
+- **The server is working at full capacity.** `handshakes=8.2 to 8.4/s` is right at the 250m / 30 ms ceiling, so it's saturated rather than broken.
+- **The event loop stalls for longer and longer.** `event-loop-stalled-max` climbs 2 s → 7 s → 10 s → 14 s. The loop drains the accept queue, and new connections keep arriving while it does, so it never gets back to the top to answer `/healthz` or send price ticks. The kubelet's 1 s probe times out. So the liveness probe is really telling you whether the process is busy, not whether it's dead.
+- **The server and the clients disagree.** The server says `connected=81` while the clients total `0` to `20`. Subscribers give up after 5 s (`hello-timeout=56`) and reconnect. The server finishes their handshake anyway and adds a dead socket to its list. (`wasted` stays at 0 because the kernel accepts the HELLO write even after the client hung up; the error only surfaces on a later send.) Most of the server's CPU goes to clients who have already left.
 - **Demand never falls.** Fixed 1 s retries mean the clients keep making 12 to 17 attempts/s regardless of how the server is doing, which is about 2x what it can handle. Each restart throws away the ~40 subscribers that did get through, so the next pod starts from zero.
-- **CrashLoopBackOff "helps" in the worst way:** while the pod is backed off, nothing is served at all (`connect-failed` climbs). When it comes back, all 180 are waiting for it.
+- **CrashLoopBackOff doesn't give it room to recover.** While the pod is backed off, nothing is served at all (`connect-failed` climbs), and when it comes back, all 180 are waiting for it.
 
-**Answer to question 1:** the new pod was Ready with zero connections. The old pod was then killed, and every connection moved to the new pod at once. Rolling updates protect you from **starting** a pod. They don't protect you from moving **long-lived connections** in one step.
+**Answer to question 1:** the new pod was Ready with zero connections. The old pod was then killed, and every connection moved to the new pod at once. A rolling update covers you while the new pod starts, but it doesn't help when all your long-lived connections move in one step.
 </details>
 
 ## Why it happens
 
-This is a **metastable failure**: the system has a good state (180 connected, zero handshakes/s) and a bad state (zero connected, more handshakes requested than can be done), and once it's in the bad state the load holding it there is entirely self-generated.
+This is known as a metastable failure. The system has a good state (180 connected, zero handshakes/s) and a bad state (zero connected, more handshakes requested than can be done). Once it's in the bad state, the load keeping it there is entirely self-generated.
 
 ```
  restart ──▶ 180 clients reconnect within 1s
@@ -131,11 +131,11 @@ This is a **metastable failure**: the system has a good state (180 connected, ze
 
 Three properties make it self-sustaining:
 
-1. **Synchronized retries.** Every client waits exactly 1 s, so they stay in lockstep forever: a thundering herd every second.
-2. **No admission control.** The server accepts everything the kernel hands it and does expensive work for each one, including clients that already left. There's no cheap way to say "not now."
-3. **A liveness probe that fails under load.** Probing through the busy event loop turns "overloaded" into "dead," and the restart throws away the progress that was made.
+1. **Synchronized retries.** Every client waits exactly 1 s, so they stay in lockstep and hit the server together every second. That's a thundering herd.
+2. **No admission control.** The server accepts everything the kernel hands it and does expensive work for each one, including clients that already left. It has no cheap way to turn a client away.
+3. **A liveness probe that fails under load.** Because the probe goes through the busy event loop, an overloaded server looks dead, and the restart throws away the progress that was made.
 
-The trigger was harmless. The design was the problem. Doubling the CPU limit only moves the threshold: it'll fail again at twice as many subscribers.
+The restart itself was harmless; the design is what turned it into an outage. Doubling the CPU limit only moves the threshold, so it'll fail again at twice as many subscribers.
 
 ## Fix it
 
@@ -148,12 +148,12 @@ kubectl -n practice-x10 rollout restart deploy/rates-stream
 
 | | Broken | Fixed | Why |
 |---|---|---|---|
-| client `RECONNECT` | `fixed` (1 s) | **`backoff`** | Wait `random(0, min(30s, 0.5s × 2^attempt))`. **Full jitter** spreads the herd out over time, and the growing window lowers demand while the server struggles. |
+| client `RECONNECT` | `fixed` (1 s) | **`backoff`** | Wait `random(0, min(30s, 0.5s × 2^attempt))`. Full jitter spreads the reconnects out over time, and the growing window lowers demand while the server struggles. |
 | client: `retry-after` | | honoured | When the server says `BUSY retry-after=N`, wait N to 2N seconds. |
 | server `ADMIT_PER_S` | off | **6** | Token bucket below the ~8/s capacity. Extra connections get a `BUSY` line and are closed. That costs microseconds instead of 30 ms, so the loop stays responsive. It also checks whether the client is still there before paying for its handshake. |
 | server `startupProbe` | none | **added** | Liveness doesn't start until the pod has answered once (up to 60 s), so the first wave can't get a freshly started pod killed. |
 
-The code:
+Here's the code:
 
 ```python
 # rates-client
@@ -183,7 +183,7 @@ def on_accept(lsock):
 <details>
 <summary>What you should find</summary>
 
-Restart at 23:48:57 (same format, trimmed):
+This time the restart was at 23:48:57 (same format, trimmed):
 
 ```
 23:49:02 clients=180 | ...
@@ -197,9 +197,9 @@ Restart at 23:48:57 (same format, trimmed):
 23:49:44 clients=180 | 1/1 Running 0 | rates-stream connected=180 handshakes=0.0/s busy-rejected= 0.0/s event-loop-stalled-max=3ms
 ```
 
-The server admits a steady ~6/s and turns the rest away cheaply (`busy-rejected=31/s` at the peak). The event loop never stalls longer than ~2 s, so `/healthz` keeps answering: **zero restarts**. The client count goes up monotonically, from 27 to 180, without dropping back. Server and clients agree on the count, because no handshakes are done for clients who left.
+The server admits a steady ~6/s and turns the rest away cheaply (`busy-rejected=31/s` at the peak). The event loop never stalls longer than ~2 s, so `/healthz` keeps answering and there are zero restarts. The client count climbs steadily from 27 to 180 without dropping back. The server and clients also roughly agree on the count, because no handshakes are done for clients who left.
 
-**Which part does the work?** Put admission control back to `off` and keep the client backoff (`kubectl -n practice-x10 set env deploy/rates-stream ADMIT_PER_S=0`; the env change is itself a restart, so it's also the trigger):
+To see which part does the work, turn admission control back `off` and keep the client backoff (`kubectl -n practice-x10 set env deploy/rates-stream ADMIT_PER_S=0`; the env change is itself a restart, so it's also the trigger):
 
 ```
 23:50:52 clients=5   | 0/1 Running 0 | rates-stream connected=50  handshakes=8.2/s event-loop-stalled-max=6091ms
@@ -209,7 +209,7 @@ The server admits a steady ~6/s and turns the rest away cheaply (`busy-rejected=
 23:52:35 clients=175 | 1/1 Running 3 | rates-stream connected=182 handshakes=3.0/s event-loop-stalled-max=307ms
 ```
 
-Backoff alone **does** escape: each failed attempt doubles the client's wait, so demand falls until the server can catch up. But it takes about 2 minutes and 3 restarts. Backoff fixes the clients you control. Admission control protects the server from the clients you don't.
+Backoff alone does recover, because each failed attempt doubles the client's wait and demand falls until the server can catch up. But it takes about 2 minutes and 3 restarts. Backoff only helps with clients you control, so you still want admission control to protect the server from the ones you don't.
 </details>
 
 ### Before / after (measured, same `rollout restart` of rates-stream with 180 subscribers)
@@ -221,16 +221,16 @@ Backoff alone **does** escape: each failed attempt doubles the client's wait, so
 | Time to 95% (171/180) reconnected | **never** (still 0 after 2.5 min) | ~118 s | **~36 s** |
 | Server "connected" vs real | 81 vs 0 (zombies) | 198 vs 38 (zombies) | 176 vs 173 |
 
-Your numbers will vary with your laptop's CPU and whatever else is running. On a fast machine with little else running, the broken setup may occasionally escape on its own after several restarts. Lower the server's CPU limit or raise `CONNS` to reproduce it.
+Your numbers will vary with your laptop's CPU and whatever else is running. On a fast machine that's otherwise idle, the broken setup may occasionally recover on its own after several restarts. If that happens, lower the server's CPU limit or raise `CONNS` to reproduce it.
 
 ## Takeaways
 
-- **Long-lived connections turn a restart into a synchronized event.** Every client of the pod you killed reconnects at the same moment. Plan capacity for **reconnect rate**, not just steady-state connections.
-- **Fixed retry delays keep clients in lockstep.** Use exponential backoff with **full jitter** (`sleep(random(0, min(cap, base × 2^n)))`) in every client, SDK and sidecar you own.
-- **Servers need a cheap "no."** Admission control (token bucket, max concurrent handshakes, `503` + `Retry-After`, `BUSY` frames) lets an overloaded server shed load for microseconds instead of doing expensive work it can't finish.
+- **Plan capacity for the reconnect rate, not just steady-state connections.** With long-lived connections, every client of the pod you killed reconnects at the same moment.
+- **Fixed retry delays keep clients in lockstep.** Use exponential backoff with full jitter (`sleep(random(0, min(cap, base × 2^n)))`) in every client, SDK and sidecar you own.
+- **Give servers a cheap way to say no.** Admission control (token bucket, max concurrent handshakes, `503` + `Retry-After`, `BUSY` frames) lets an overloaded server shed load in microseconds instead of doing expensive work it can't finish.
 - **Don't do expensive work for clients who already left.** Check before the handshake, and bound the queue (the listen backlog is a queue too).
-- **Liveness probes must not fail because the process is busy.** Serve health off the hot path (own thread or port), keep liveness generous, use a **startup probe** for the cold-start window, and let **readiness** do the load-shedding. A liveness restart under overload throws away progress and makes the herd bigger.
-- **Metastable failures outlive their trigger.** If "scale the clients to zero and back" fixes it, you have a retry or reconnect storm, not a capacity problem.
+- **A liveness probe shouldn't fail because the process is busy.** Serve health off the hot path (own thread or port), keep liveness generous, use a startup probe for the cold-start window, and let readiness do the load-shedding. A liveness restart under overload throws away progress and makes the herd bigger.
+- **A metastable failure continues after its trigger is gone.** If "scale the clients to zero and back" fixes it, you have a retry or reconnect storm, not a capacity problem.
 - **Drain gracefully on the server side, too.** Closing connections gradually (or with a `GOAWAY`/reconnect hint and a random delay) before shutdown spreads the reconnects out at the source.
 
 ## Seen in the wild

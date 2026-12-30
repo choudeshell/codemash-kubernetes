@@ -4,9 +4,9 @@
 
 ## The story
 
-A new report job ships Friday afternoon. The pod sits at `Pending`. Nothing in the logs, because there are no logs. The container never started. Someone suggests deleting the pod. Someone else suggests restarting the node.
+A new report job ships on Friday afternoon and its pod sits at `Pending`. There are no logs to look at, because the container never started. Someone suggests deleting the pod, and someone else suggests restarting the node.
 
-Neither of those helps. The scheduler already told you exactly why. You just have to read it.
+Neither of those will help. The scheduler has already recorded exactly why it can't place the pod, so the first step is to go and read that.
 
 ## Break it (part A: resources)
 
@@ -37,9 +37,9 @@ Warning  FailedScheduling  default-scheduler  0/3 nodes are available:
   preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.
 ```
 
-Read it as a tally: **every node is accounted for, and each one has a reason.** The control plane is tainted, the batch node is tainted, and the one general node doesn't have 16 CPUs.
+The message works like a tally, with a reason for every node in the cluster. The control plane is tainted, the batch node is tainted, and the one general node doesn't have 16 CPUs.
 
-`kubectl logs` returns **nothing at all**, not even an error, because there is no container yet. **Pending means it's a scheduling problem. Look at events, not logs.**
+`kubectl logs` returns nothing at all, not even an error, because there is no container yet. When a pod is `Pending`, you have a scheduling problem, and the **events** will tell you more than the logs.
 </details>
 
 ## Break it (part B: taints)
@@ -59,9 +59,9 @@ kubectl describe node k3d-hardparts-agent-1     # look for the Taints: line
   1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }.
 ```
 
-`untolerated taint {dedicated: batch}` on the one node that matches the `nodeSelector`. The other two nodes `didn't match Pod's node affinity/selector`.
+The scheduler is reporting `untolerated taint {dedicated: batch}` for the one node that matches the `nodeSelector`. The other two nodes are ruled out by the selector (`didn't match Pod's node affinity/selector`) or by their own taint.
 
-A `nodeSelector` lets the pod **pick** a node. A toleration lets the pod **be accepted** by a tainted node. Dedicated nodes need both.
+A `nodeSelector` controls which nodes the pod asks for. A toleration lets a tainted node accept it. To run on a dedicated node, the pod needs both.
 </details>
 
 ## Fix it
@@ -75,10 +75,10 @@ kubectl get pods -o wide -l 'app in (report-generator,batch-worker)'
 
 ## Takeaways
 
-- `Pending` with no node means **the scheduler said no**. The reason is in `FailedScheduling` events.
-- The message accounts for every node. Read it one node at a time.
-- Requests are what the scheduler uses, not actual usage. A pod that requests 16 cores needs 16 free cores *on paper*.
-- Other reasons you will see in this event: `didn't match pod anti-affinity`, `volume node affinity conflict`, `Too many pods`, PVC `unbound`.
+- `Pending` with no node means the scheduler couldn't place the pod. The reason is in the `FailedScheduling` events.
+- That message covers every node, so go through it one node at a time.
+- The scheduler works from requests, not actual usage. A pod that requests 16 cores needs a node with 16 *unreserved* cores, even if the node is idle.
+- Other reasons you may see in this event: `didn't match pod anti-affinity`, `volume node affinity conflict`, `Too many pods`, PVC `unbound`.
 
 ## Clean up
 

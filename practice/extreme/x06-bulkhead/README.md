@@ -2,15 +2,15 @@
 
 **Difficulty:** Extreme · **Time:** ~45 min · **Concepts:** thread pools, bulkheads, client timeouts, head-of-line blocking, liveness probes that share the request pool, load shedding
 
-> **Signature:** only the PDF renderer is slow, yet **every** route fails, including `/invoice`, which never touches PDFs. `billing-api` logs `pool busy=8/8 (pdf=8 invoice=0)` with a `queued=` count that keeps climbing. `/invoice` drops from 20 ok/s at 2 ms to **0 ok/s**. Then the liveness probe (which waits in the same line) times out and the kubelet restarts a perfectly good process, **4 times in 100 seconds**.
+> **Signature:** only the PDF renderer is slow, yet every route fails, including `/invoice`, which never touches PDFs. `billing-api` logs `pool busy=8/8 (pdf=8 invoice=0)` with a `queued=` count that keeps climbing. `/invoice` drops from 20 ok/s at 2 ms to 0 ok/s. Then the liveness probe, which waits in the same line, times out and the kubelet restarts a process that has nothing wrong with it, 4 times in 100 seconds.
 
 ## The story
 
 It's the month-end bill run. Customer service, the portal, and the bill-run scheduler all use `billing-api`. Most calls are cheap invoice lookups (`/invoice`). A few download the invoice PDF (`/invoice/pdf`), and that route calls the `pdf-renderer` service.
 
-At 09:00 the PDF renderer's font cache is evicted and every PDF takes 10 seconds to render. Nobody would mind slow PDFs. But within five seconds, **invoice lookups stop working too**, the portal shows "service unavailable", and `billing-api` goes into a restart loop. The on-call engineer sees `billing-api` restarting with liveness failures and starts looking for a memory leak in `billing-api`.
+At 09:00 the PDF renderer's font cache is evicted and every PDF takes 10 seconds to render. Slow PDFs on their own would be tolerable. But within five seconds invoice lookups stop working too, the portal shows "service unavailable", and `billing-api` goes into a restart loop. The on-call engineer sees `billing-api` restarting with liveness failures and starts looking for a memory leak in `billing-api`.
 
-`billing-api` has no bug. Its eight worker threads are all sitting in a socket read, waiting for PDFs.
+There's no leak to find. All eight of `billing-api`'s worker threads are sitting in a socket read, waiting for PDFs.
 
 ## The system
 
@@ -27,14 +27,14 @@ At 09:00 the PDF renderer's font cache is evicted and every PDF takes 10 seconds
                                                      └──────────────────────────────┘
 ```
 
-Everything is plain Python in the `x06-code` ConfigMap. Knobs:
+It's all plain Python in the `x06-code` ConfigMap. These are the settings you can change:
 
 | Knob | Where | Broken value | What it does |
 |---|---|---|---|
 | `WORKERS` | billing-api | `8` | Size of the one thread pool every request needs (like Tomcat `maxThreads`, gunicorn sync workers, a fixed .NET/Java pool). |
 | `PDF_TIMEOUT_MS` | billing-api | `0` (none) | How long a worker waits for pdf-renderer. `0` = forever (many HTTP clients' default). |
 | `BULKHEAD_SLOTS` | billing-api | `0` (off) | Max workers that may be inside a pdf-renderer call at once. Extra PDF requests get an instant `503`. |
-| `RENDER_MS` | pdf-renderer | `300` | Time to render a PDF. **The fault knob.** |
+| `RENDER_MS` | pdf-renderer | `300` | Time to render a PDF. This is the one you'll change to cause the fault. |
 | `INVOICE_RPS`, `PDF_RPS` | billrun | `20`, `2` | Open-loop load: requests keep arriving whatever the server does. |
 
 ## Baseline
@@ -46,18 +46,18 @@ kubectl -n practice-x06 logs -f deploy/billing-api      # terminal 1
 kubectl -n practice-x06 logs -f deploy/billrun          # terminal 2
 ```
 
-Healthy, after about 30 seconds:
+After about 30 seconds, a healthy system looks like this:
 
 ```
 pool busy=0/8 (pdf=0 invoice=0 health=0) queued=0    | /invoice ok= 20.0/s p95=     2ms | /pdf ok= 2.0/s timeout= 0.0/s shed= 0.0/s p95=   303ms | bulkhead=off pdf_timeout=none
 billrun /invoice ok= 20.0/s failed=  0.0/s success=100.0% p95=    3ms | /pdf ok= 2.0/s 503= 0.0/s 504= 0.0/s timeout= 0.0/s
 ```
 
-PDFs need 2/s × 0.3 s = 0.6 workers on average. Invoices need 20/s × 5 ms = 0.1. Eight workers looks like a 10x safety margin.
+On average, PDFs need 2/s × 0.3 s = 0.6 workers and invoices need 20/s × 5 ms = 0.1, so eight workers looks like a 10x safety margin.
 
 ## Break it
 
-The renderer gets slow. Nothing else changes:
+Make the renderer slow and leave everything else alone:
 
 ```bash
 kubectl -n practice-x06 set env deploy/pdf-renderer RENDER_MS=10000
@@ -89,7 +89,7 @@ Look at the `pool busy=` part of the log line. Which route is using the workers?
 
 Captured on the workshop cluster. The fault went on at 02:49:23.
 
-**The clients.** Within 10 seconds, invoice lookups go from 100% to **0%**. Every few seconds there is a short burst of success, then it drops back to zero:
+**The clients.** Within 10 seconds, invoice lookups go from 100% to 0%. Every so often there's a short burst of success before it drops back to zero:
 
 ```
 02:49:23 billrun /invoice ok= 20.2/s failed=  0.0/s success=100.0% p95=    4ms | /pdf ok= 2.0/s ...
@@ -103,7 +103,7 @@ Captured on the workshop cluster. The fault went on at 02:49:23.
 02:50:38 billrun /invoice ok=  0.0/s failed= 18.0/s success=  0.0% p95=    0ms | ...
 ```
 
-**The server.** All 8 workers are inside `/invoice/pdf`. Zero are on `/invoice`. The line of waiting requests grows by about 22 per second, because every request arrives and nothing leaves:
+**The server.** All 8 workers are inside `/invoice/pdf` and none are on `/invoice`. The line of waiting requests grows by about 22 per second, because requests keep arriving and nothing leaves:
 
 ```
 02:50:47 billing-api: workers=8 bulkhead=off pdf_timeout_ms=none
@@ -112,9 +112,9 @@ Captured on the workshop cluster. The fault went on at 02:49:23.
 02:51:02 pool busy=8/8 (pdf=8 invoice=0 health=0) queued=208  | /invoice ok= 15.8/s p95=  8820ms | /pdf ok= 1.6/s timeout= 0.0/s shed= 0.0/s p95= 10010ms
 ```
 
-`/invoice p95=8820ms`: the invoice math still takes 5 ms. The other 8.8 seconds were spent waiting for a worker. And the "ok" invoices at 02:51:02 were answered **after** billrun's 5 s timeout, so the client never saw them. That work was wasted.
+The invoice math still takes 5 ms, so with `/invoice p95=8820ms`, the other 8.8 seconds went to waiting for a worker. The "ok" invoices at 02:51:02 were also answered after billrun's 5 s timeout, so the client never saw them and that work was wasted.
 
-**The kubelet.** `/healthz` waits in the same line as everyone else:
+**The kubelet.** `/healthz` has to wait in the same line as everything else:
 
 ```
 Warning  Unhealthy  pod/billing-api-...  Readiness probe failed: ... context deadline exceeded (Client.Timeout exceeded while awaiting headers)
@@ -125,12 +125,12 @@ NAME                           READY   STATUS    RESTARTS      AGE
 billing-api-9998f8bcb-v4kph    1/1     Running   4 (16s ago)   2m23s
 ```
 
-**4 restarts in 100 seconds.** Each restart throws away the queue, so you get a few seconds of working invoices (the `success=98%` bursts above), the 8 workers fill up with PDF calls again, and the cycle repeats. `kubectl top` shows billing-api at a few millicores: it isn't busy, it's **waiting**.
+That's 4 restarts in 100 seconds. Each one throws away the queue, so you get a few seconds of working invoices (the `success=98%` bursts above) until the 8 workers fill up with PDF calls and it happens again. `kubectl top` shows billing-api at only a few millicores, because it's waiting rather than doing work.
 </details>
 
 ## Why it happens
 
-**Little's Law** says the number of workers a route occupies = arrival rate × time each request holds a worker.
+Little's Law says that the number of workers a route occupies = arrival rate × time each request holds a worker.
 
 | Route | Rate | Hold time | Workers needed |
 |---|---|---|---|
@@ -138,13 +138,13 @@ billing-api-9998f8bcb-v4kph    1/1     Running   4 (16s ago)   2m23s
 | `/invoice/pdf` (healthy) | 2/s | 0.3 s | 0.6 |
 | `/invoice/pdf` (renderer slow) | 2/s | **10 s** | **20** |
 
-The pool has 8. The PDF route needs 20, so it takes **all** of them within about 4 seconds, and it keeps them. Every other request, including `/invoice` and the kubelet's `/healthz`, waits for a worker that a PDF call will hand back 10 seconds from now, straight to the next PDF in line.
+The pool has 8 workers and the PDF route needs 20, so within about 4 seconds it has taken all of them, and it keeps them. Every other request, including `/invoice` and the kubelet's `/healthz`, is stuck waiting. When a PDF call finally gives up its worker 10 seconds later, that worker goes straight to the next PDF in line.
 
 Three things make this worse:
 
-- **No client timeout.** With `timeout=None`, a worker waits as long as the renderer takes. The slowest dependency sets how long you hold a worker.
-- **A shared pool is a shared fate.** The pool doesn't know `/invoice` is cheap and important, and `/invoice/pdf` is slow and optional. First come, first served.
-- **The liveness probe runs through the same pool.** The kubelet concludes the process is dead and restarts it. That makes the outage worse: in-flight work is lost and the pod cycles through not-ready.
+- **There's no client timeout.** With `timeout=None`, a worker waits as long as the renderer takes, so your slowest dependency decides how long workers are held.
+- **Every route shares one pool.** The pool is first come, first served. It doesn't know that `/invoice` is cheap and important while `/invoice/pdf` is slow and optional.
+- **The liveness probe runs through the same pool.** The kubelet concludes the process is dead and restarts it, which makes the outage worse, since in-flight work is lost and the pod cycles through not-ready.
 
 The code that matters (`billing_api.py`):
 
@@ -173,26 +173,26 @@ def pdf(self):
 
 ### "Just add a timeout" is not enough
 
-Try the obvious fix by itself first. The renderer is still at 10 s:
+Try the obvious fix by itself first, with the renderer still at 10 s:
 
 ```bash
 kubectl -n practice-x06 set env deploy/billing-api PDF_TIMEOUT_MS=3000
 ```
 
-At 2 PDFs/s, a 3 s timeout means 2 × 3 = **6 of 8 workers** are stuck on PDFs. It looks fixed:
+At 2 PDFs/s, a 3 s timeout means 2 × 3 = 6 of the 8 workers are stuck on PDFs. That leaves enough for invoices, so it looks fixed:
 
 ```
 02:51:48 pool busy=6/8 (pdf=6 invoice=0 health=0) queued=0    | /invoice ok= 20.0/s p95=     2ms | /pdf ok= 0.0/s timeout= 2.0/s ...
 ```
 
-Now the month-end reprint job raises PDF traffic from 2/s to 3/s (`kubectl -n practice-x06 set env deploy/billrun PDF_RPS=3`). That needs 9 workers, and the pool has 8:
+Now suppose the month-end reprint job raises PDF traffic from 2/s to 3/s (`kubectl -n practice-x06 set env deploy/billrun PDF_RPS=3`). That needs 9 workers, and the pool has 8:
 
 ```
 02:53:02 pool busy=8/8 (pdf=8 invoice=0 health=0) queued=61   | /invoice ok= 21.4/s p95=  3790ms | /pdf ok= 0.0/s timeout= 3.2/s ...
 billing-api-5dd4f4465c-wkwmd   0/1     Running   1 (26s ago)   115s
 ```
 
-`/invoice` p95 goes back to 3.8 s and the liveness restarts start again. A timeout caps **how long** one call can hold a worker. It does not cap **how many** workers the slow dependency can hold. You need both.
+`/invoice` p95 climbs to 3.8 s and the liveness restarts come back. A timeout caps how long one call can hold a worker, but it doesn't cap how many workers the slow dependency can hold at once. You need to limit both.
 
 ## Fix it
 
@@ -203,10 +203,10 @@ kubectl -n practice-x06 rollout status deploy/billing-api
 
 | | Broken | Fixed | Why |
 |---|---|---|---|
-| `BULKHEAD_SLOTS` | off | **2** | PDF calls may hold at most 2 of 8 workers. The 3rd concurrent PDF request gets an **instant** `503`, so it doesn't sit holding a worker. At least 6 workers always stay free for everything else. |
+| `BULKHEAD_SLOTS` | off | **2** | PDF calls may hold at most 2 of 8 workers. The 3rd concurrent PDF request gets an instant `503`, so it doesn't sit holding a worker. At least 6 workers always stay free for everything else. |
 | `PDF_TIMEOUT_MS` | none | **3000** | A PDF call holds its slot for at most 3 s, under the client's 5 s timeout. |
 
-pdf-renderer is **still** at 10 s, and billrun is still sending 3 PDFs/s (the case that broke the timeout-only fix):
+For this check, pdf-renderer is still at 10 s and billrun is still sending 3 PDFs/s, which is the case that broke the timeout-only fix:
 
 <details>
 <summary>What you should find</summary>
@@ -220,9 +220,9 @@ NAME                           READY   STATUS    RESTARTS   AGE
 billing-api-7df9f799ff-42j5w   1/1     Running   0          62s
 ```
 
-PDFs still fail. The renderer is broken, and nothing in billing-api can fix that. But they fail **fast** (`503` in about a millisecond), and the failure stays inside the PDF feature. Invoices and the liveness probe don't notice.
+PDFs still fail, because the renderer is broken and nothing in billing-api can fix that. The difference is that most of them now fail quickly (`503` in about a millisecond) and the failure stays inside the PDF feature. Invoices and the liveness probe aren't affected.
 
-When the renderer recovers (`set env deploy/pdf-renderer RENDER_MS=300`), PDFs come straight back, because 0.6 workers fit easily inside 2 slots:
+When the renderer recovers (`set env deploy/pdf-renderer RENDER_MS=300`), PDFs start working again right away, because 0.6 workers fit easily inside 2 slots:
 
 ```
 pool busy=0/8 (pdf=0 invoice=0 health=0) queued=0    | /invoice ok= 20.0/s p95=     2ms | /pdf ok= 2.0/s timeout= 0.0/s shed= 0.0/s p95=   304ms | bulkhead=2 slots pdf_timeout=3000
@@ -239,21 +239,21 @@ pool busy=0/8 (pdf=0 invoice=0 health=0) queued=0    | /invoice ok= 20.0/s p95= 
 | `/invoice` p95 (client) | timeouts (> 5 s) | 4 ms → **3.8 s** | **5 ms** |
 | billing-api restarts | **4 in 100 s** | 0 → **1 in 60 s** | **0** |
 
-Your numbers will vary with your laptop and whatever else the cluster is running. The shape won't.
+Your numbers will depend on your laptop and whatever else the cluster is running, but the overall pattern should be the same.
 
 ## Takeaways
 
-- **Little's Law sizes your pools.** Workers in use = rate × hold time. A dependency that gets 30x slower needs 30x the workers, and it will take them from your other routes.
-- **A shared pool is a shared fate.** Give each slow or optional dependency its own bulkhead (a semaphore, a separate pool, a separate connection pool), sized so that when it's full, the rest of the service still has room.
+- **Use Little's Law to size your pools.** Workers in use = rate × hold time, so a dependency that gets 30x slower needs 30x the workers, and it will take them from your other routes.
+- **Isolate slow or optional dependencies.** Give each one its own bulkhead (a semaphore, a separate pool, a separate connection pool), sized so that when it's full, the rest of the service still has room.
 - **When the bulkhead is full, fail fast.** An instant `503` is better than a request queued behind work that won't finish in time.
 - **Every outbound call needs a timeout, shorter than your caller's.** The default in many clients is "forever."
-- **A timeout limits duration, a bulkhead limits concurrency.** You need both.
-- **Liveness probes that go through the request pool turn overload into restarts.** Restarts throw away work and make the outage worse. Keep liveness cheap and independent of request handling (or of dependencies), and let readiness do the load-shedding.
-- **Low CPU plus high latency means you are waiting, not computing.** Check pool usage and queue depth, not just `kubectl top`.
+- **Use a timeout and a bulkhead together.** The timeout limits duration and the bulkhead limits concurrency.
+- **Keep liveness probes out of the request pool.** Otherwise overload turns into restarts, which throw away work and make the outage worse. Keep liveness cheap and independent of request handling (or of dependencies), and let readiness do the load-shedding.
+- **Low CPU with high latency usually means the service is waiting on something.** Check pool usage and queue depth as well as `kubectl top`.
 
 ## Seen in the wild
 
-This is one of the most common real outages in service-oriented systems: a reporting, export, or third-party call (PDF generation, a tax or address-validation API, an email gateway) slows down, and the whole web tier stops answering, including health checks, so the orchestrator restarts healthy instances. It is why Hystrix popularized "bulkhead" thread pools, why Resilience4j and Polly ship bulkhead policies, and why the post-incident fix is usually "add a timeout and a separate pool for that client."
+This is one of the most common outages in service-oriented systems. A reporting, export, or third-party call (PDF generation, a tax or address-validation API, an email gateway) slows down, and the whole web tier stops answering, health checks included, so the orchestrator restarts healthy instances. It's why Hystrix popularized "bulkhead" thread pools, why Resilience4j and Polly ship bulkhead policies, and why the post-incident fix is usually "add a timeout and a separate pool for that client."
 
 ## Clean up
 

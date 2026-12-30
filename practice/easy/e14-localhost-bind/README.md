@@ -6,7 +6,7 @@
 
 ## The story
 
-The meter-reads API returns monthly kWh per meter for the billing UI. The developer ran it on their laptop, curled `localhost:8080`, and it worked. They containerized it and deployed it straight to the cluster. Now the pod restarts every 20 seconds. The developer execs into the pod, hits the API, and gets JSON back. "The app is fine, Kubernetes is broken."
+The meter-reads API returns monthly kWh per meter for the billing UI. The developer ran it on their laptop, curled `localhost:8080`, and it worked, so they containerized it and deployed it straight to the cluster. Now the pod restarts every 20 seconds. When the developer execs into the pod and hits the API, they get JSON back. "The app is fine, Kubernetes is broken."
 
 ## Break it
 
@@ -25,7 +25,7 @@ kubectl exec -n practice-e14 deploy/meter-reads -- netstat -tln                 
 kubectl run client -n practice-e14 --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://meter-reads:8080/
 ```
 
-(Run the `exec` commands right after a restart if you get `container not found`. The pod is being killed regularly.)
+(If you get `container not found`, run the `exec` commands right after a restart. The pod is being killed regularly.)
 
 <details>
 <summary>What you should find</summary>
@@ -52,7 +52,7 @@ The logs:
 meter-reads API listening on http://127.0.0.1:8080
 ```
 
-Compare the two addresses: **the probe dials `10.42.0.102` (the pod IP), and the app listens on `127.0.0.1`**. `connection refused` means nothing is listening on that address and port, even though the process is running.
+Compare the two addresses. The probe dials `10.42.0.102` (the pod IP), and the app listens on `127.0.0.1`. `connection refused` means nothing is listening on that address and port, even though the process is running.
 
 From inside the pod it works, because you're on the same loopback:
 
@@ -67,7 +67,7 @@ Proto Recv-Q Send-Q Local Address           Foreign Address         State
 tcp        0      0 127.0.0.1:8080          0.0.0.0:*               LISTEN
 ```
 
-`Local Address 127.0.0.1:8080` means "only connections from inside this network namespace." Each pod has its **own** loopback interface. The kubelet, other pods and the Service all arrive on the pod's `eth0` (`10.42.0.102`), and nothing listens there.
+`Local Address 127.0.0.1:8080` means the app only accepts connections from inside this network namespace. Each pod has its **own** loopback interface. The kubelet, other pods and the Service all arrive on the pod's `eth0` (`10.42.0.102`), and nothing listens there.
 
 Through the Service:
 
@@ -77,9 +77,9 @@ wget: can't connect to remote host (10.43.208.148): Connection refused
 
 The pod never becomes Ready, so the EndpointSlice marks it `{"ready":false,"serving":false,…}` and `kubectl get endpoints` shows an empty `ENDPOINTS` column. A Service with no ready endpoints refuses connections.
 
-So the "it works when I exec in" test was misleading. **Testing from inside the pod skips the network path that real traffic uses.** Test the way real traffic arrives: through the Service, from another pod.
+That makes the "it works when I exec in" test misleading, because testing from inside the pod skips the network path that real traffic uses. Go through the Service, from another pod, to test it the way real traffic arrives.
 
-> Bonus gotcha: `wget http://localhost:8080/` inside this pod also fails with `Connection refused`. In `/etc/hosts`, `localhost` maps to both `127.0.0.1` and `::1`, and busybox `wget` tries IPv6 `::1` first. The app only listens on IPv4. When you're checking a listen address, use the literal IP.
+> One more gotcha: `wget http://localhost:8080/` inside this pod also fails with `Connection refused`. In `/etc/hosts`, `localhost` maps to both `127.0.0.1` and `::1`, and busybox `wget` tries IPv6 `::1` first. The app only listens on IPv4. When you're checking a listen address, use the literal IP.
 </details>
 
 ## Fix it
@@ -112,11 +112,11 @@ Many dev servers default to localhost for safety: Flask's `app.run()`, `python -
 
 ## Takeaways
 
-- In a container, listen on **`0.0.0.0`** (or `::` for IPv4 and IPv6). `127.0.0.1` is reachable only from inside the pod.
-- `connection refused` = nothing is listening **on that address:port**. Compare the IP in the probe error with the address in the app's startup log.
-- `kubectl exec … wget 127.0.0.1` proves the process works. It doesn't prove the pod is reachable. Test through the Service from another pod.
+- In a container, listen on `0.0.0.0` (or `::` for IPv4 and IPv6). `127.0.0.1` is reachable only from inside the pod.
+- `connection refused` means nothing is listening on that address and port. Compare the IP in the probe error with the address in the app's startup log.
+- `kubectl exec … wget 127.0.0.1` proves the process works, but not that the pod is reachable. Test through the Service from another pod.
 - `netstat -tln` (or `ss -tln`) inside the container shows the listen address directly.
-- Failing liveness + failing readiness + `connection refused` from the very first probe → think listen address and port before you think "slow start" (Lab 02).
+- If liveness and readiness both fail with `connection refused` from the very first probe, check the listen address and port before you suspect a slow start (Lab 02).
 
 ## Clean up
 

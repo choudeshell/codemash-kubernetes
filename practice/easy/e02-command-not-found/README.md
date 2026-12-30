@@ -6,7 +6,7 @@
 
 ## The story
 
-The site registry service (the list of every building, meter and account a customer owns) needed one more flag. A developer rewrote the `command:` line to add it, and in the process changed `./podinfo` to `podinfo`, because "that's how you run a program." The image is fine and the tag is fine. The pod has been restarting since lunch, and its logs are blank.
+The site registry service (the list of every building, meter and account a customer owns) needed one more flag. A developer rewrote the `command:` line to add it, and in the process changed `./podinfo` to `podinfo`, because "that's how you run a program." The image and the tag are both fine, but the pod has been restarting since lunch and its logs are blank.
 
 ## Break it
 
@@ -26,7 +26,7 @@ kubectl describe pod -n practice-e02 -l app=site-registry       # Last State, Ex
 <details>
 <summary>What you should find</summary>
 
-Both `logs` commands print **nothing at all**. That isn't a logging problem: the process never started, so it never wrote anything.
+Both `logs` commands print nothing at all. That isn't a logging problem. The process never started, so it never wrote anything.
 
 ```
 NAME                            READY   STATUS              RESTARTS     AGE
@@ -52,13 +52,13 @@ Events:
   Warning  BackOff  … Back-off restarting failed container api in pod site-registry-…
 ```
 
-Clues worth noticing:
+A few clues in there:
 
-- **`Started: 1969`** (the Unix epoch, shown in your local time zone). The container was created but never started.
-- **Exit code 128** with reason `StartError` means the runtime failed to launch the process. Compare exit `1` (your app failed), `137` (killed, see Lab 02 and 04) and `127` (a **shell** couldn't find a command, which you'd get with `sh -c "podinfo"`).
-- `Pulled` and `Created` succeeded. The image is fine.
+- **`Started: 1969`** is the Unix epoch, shown in your local time zone. The container was created but never started.
+- **Exit code 128** with reason `StartError` means the runtime failed to launch the process. Compare that with exit `1` (your app failed), `137` (killed, see Lab 02 and 04) and `127` (a **shell** couldn't find a command, which you'd get with `sh -c "podinfo"`).
+- `Pulled` and `Created` succeeded, so the image is fine.
 
-Where is the binary? The image's working directory is `/home/app` and the binary sits there, but `/home/app` isn't on `$PATH`. When `command:` has no `/` in it, the runtime only searches `$PATH`. Check it yourself with the fixed pod:
+So where is the binary? The image's working directory is `/home/app` and the binary sits there, but `/home/app` isn't on `$PATH`. When `command:` has no `/` in it, the runtime only searches `$PATH`. You can check this yourself with the fixed pod:
 
 ```bash
 kubectl exec -n practice-e02 deploy/site-registry -- sh -c 'echo PATH=$PATH; pwd; ls'
@@ -87,10 +87,10 @@ kubectl logs -n practice-e02 deploy/site-registry --tail=2
 
 ## Takeaways
 
-- `command:` **replaces** the image's `ENTRYPOINT`, and `args:` replaces `CMD`. If you only need to add flags, use `args:` and leave the entrypoint alone.
-- Empty logs plus `StartError` means the process never ran, so look at the events and `Last State: Message`, not the logs.
+- `command:` replaces the image's `ENTRYPOINT`, and `args:` replaces `CMD`. If you only need to add flags, use `args:` and leave the entrypoint alone.
+- Empty logs plus `StartError` means the process never ran. Look at the events and `Last State: Message` instead of the logs.
 - A bare name like `podinfo` only works if it's on the image's `$PATH`. Use a path (`./podinfo` or `/home/app/podinfo`) when it isn't.
-- Exit codes: `128` = couldn't start, `127` = shell: command not found, `126` = not executable, `137` = SIGKILL, `1` = the app said no.
+- Exit codes: `128` = couldn't start, `127` = shell couldn't find the command, `126` = not executable, `137` = SIGKILL, `1` = the app exited with an error.
 
 ## Clean up
 

@@ -6,9 +6,9 @@
 
 ## The story
 
-Three billing services are moving to the new cluster: `meter-ingest`, `invoice-render` and `tariff-sync`. Each manifest was copy-pasted from a different team's repo, and someone "tidied up" the image lines on the way. The tag is right on all three. None of them start.
+Three billing services are moving to the new cluster: `meter-ingest`, `invoice-render` and `tariff-sync`. Each manifest was copied from a different team's repo, and someone "tidied up" the image lines on the way. All three have the right tag, but none of them start.
 
-"It's probably a registry outage" gets typed into Slack before anyone reads the event.
+Someone has already typed "It's probably a registry outage" into Slack, and nobody has read the event yet.
 
 ## Break it
 
@@ -26,7 +26,7 @@ kubectl get events -n practice-e01 --field-selector reason=Failed
 kubectl get deploy -n practice-e01 -o wide                     # IMAGES column, all three side by side
 ```
 
-For each of the three pods, answer: **is the problem the registry host, the repository path, or my credentials?**
+For each of the three pods, work out whether the problem is the registry host, the repository path, or your credentials.
 
 <details>
 <summary>What you should find</summary>
@@ -38,7 +38,7 @@ meter-ingest-5b86ff45d7-v8vwb     0/1     ImagePullBackOff   0          24s
 tariff-sync-6bb6776dc6-pc5sl      0/1     ImagePullBackOff   0          24s
 ```
 
-`RESTARTS 0`: the container never existed, so there's nothing to restart and nothing to `logs`. The answer is in the events.
+`RESTARTS 0` is there because the container never existed. There's nothing to restart and nothing for `logs` to show, so the answer has to come from the events.
 
 **meter-ingest**: `ghcr.io/podinfo/podinfo:6.7.1` (wrong org)
 
@@ -61,9 +61,9 @@ Failed to pull image "registry.billing.internal/podinfo/podinfo:6.7.1": … fail
   Head "https://registry.billing.internal/v2/podinfo/podinfo/manifests/6.7.1": dial tcp: lookup registry.billing.internal: no such host
 ```
 
-The surprise: **a repository that doesn't exist usually looks like an auth error, not "not found".** Public registries won't tell anonymous users whether a private repo exists, so a typo in the org or repo name comes back as `403`, `denied`, or `may require authorization`. Before you start debugging pull secrets, check the spelling.
+The surprising part is that **a repository that doesn't exist usually looks like an auth error, not "not found".** Public registries won't tell anonymous users whether a private repo exists, so a typo in the org or repo name comes back as `403`, `denied`, or `may require authorization`. Check the spelling before you start debugging pull secrets.
 
-Compare a bad **tag** on a repo that does exist (you'll see this one elsewhere in the workshop):
+Compare that with a bad **tag** on a repo that does exist (you'll see this one elsewhere in the workshop):
 
 ```
 Failed to pull image "ghcr.io/stefanprodan/podinfo:6.7.1-nope": rpc error: code = NotFound … ghcr.io/stefanprodan/podinfo:6.7.1-nope: not found
@@ -90,11 +90,11 @@ All three now use `ghcr.io/stefanprodan/podinfo:6.7.1` and go `1/1 Running`.
 
 ## Takeaways
 
-- An image reference is `registry/namespace/repository:tag`. No registry means `docker.io`. No namespace on Docker Hub means `library/`.
-- `ImagePullBackOff` is only a waiting state. The **`Failed to pull image` event** has the reason, and it's always at the end of a long line.
-- `not found` blames the tag. `denied` / `403` blames the path **or** your credentials. Rule out typos before you touch `imagePullSecrets`.
-- `no such host` during a pull is DNS on the **node**, not inside the pod.
-- No container ever ran, so `kubectl logs` has nothing. Use `describe` and events.
+- An image reference is `registry/namespace/repository:tag`. If you leave out the registry you get `docker.io`, and if you leave out the namespace on Docker Hub you get `library/`.
+- `ImagePullBackOff` is only a waiting state. The reason is in the `Failed to pull image` event, always at the end of a long line.
+- `not found` points to the tag. `denied` / `403` points to the path or your credentials, so rule out typos before you touch `imagePullSecrets`.
+- `no such host` during a pull is a DNS problem on the **node**, not inside the pod.
+- Since no container ever ran, `kubectl logs` has nothing to show. Use `describe` and events.
 
 ## Clean up
 

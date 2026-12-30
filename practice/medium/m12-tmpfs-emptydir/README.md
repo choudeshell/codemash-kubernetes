@@ -6,7 +6,7 @@
 
 ## The story
 
-The statement spooler renders utility-bill PDFs into a spool directory, and an uploader ships them out in batches of 40. A developer profiled it locally: about 14MiB of RSS, flat, no leak. The limit was set to 64Mi, "generous". Then someone noticed the spool was on slow disk and switched it to `emptyDir: { medium: Memory }`, "a RAM disk, way faster".
+The statement spooler renders utility-bill PDFs into a spool directory, and an uploader ships them out in batches of 40. A developer profiled it locally and saw about 14MiB of RSS, flat, with no leak, so a 64Mi limit seemed "generous". Then someone noticed the spool was on slow disk and switched it to `emptyDir: { medium: Memory }`, "a RAM disk, way faster".
 
 Now the spooler is OOMKilled a minute after every deploy, and then crash-loops so fast it never logs a line. The heap profile still says 14MiB.
 
@@ -19,7 +19,7 @@ kubectl -n practice-m12 logs deploy/statement-spooler -f        # watch spool= v
 
 ## Investigate
 
-Move quickly for the first three commands; you have about a minute before the first kill.
+You have about a minute before the first kill, so move quickly through the first few commands.
 
 ```bash
 kubectl -n practice-m12 exec deploy/statement-spooler -- df -h /spool
@@ -40,7 +40,7 @@ kubectl -n practice-m12 get deploy statement-spooler -o jsonpath='{.spec.templat
 <details>
 <summary>What you should find</summary>
 
-The app's own view, right up to the kill:
+This is what the app reports, right up to the kill:
 
 ```
 spooled statement 25: spool=50MiB process_rss=14MiB
@@ -56,7 +56,7 @@ tmpfs                    64.0M     36.0M     28.0M  56% /spool
 38.0M	/spool
 ```
 
-The cgroup (what the kernel enforces the limit against) sees the spool as memory. `shmem` is tmpfs pages:
+The kernel enforces the limit against the cgroup, and the cgroup counts the spool as memory. `shmem` is tmpfs pages:
 
 ```
 49389568          <- memory.current: ~47MiB
@@ -66,7 +66,7 @@ file 40292352
 shmem 39845888    <- the spool: ~38MiB, and it can't be reclaimed or swapped
 ```
 
-And `kubectl top` at the same moment said `24Mi`, because metrics-server samples every ~15s and lags behind. Don't trust `top` alone for fast-growing memory.
+At the same moment, `kubectl top` said `24Mi`, because metrics-server samples every ~15s and lags behind. Don't rely on `top` alone for fast-growing memory.
 
 `describe` after a couple of restarts:
 
@@ -86,17 +86,17 @@ And `kubectl top` at the same moment said `24Mi`, because metrics-server samples
       memory:  64Mi
 ```
 
-`logs --previous` gives `unable to retrieve container logs`: the restarted container died before it wrote anything.
+`logs --previous` gives `unable to retrieve container logs`, because the restarted container died before it wrote anything.
 
-Two mechanisms combine:
+Two things are going on here:
 
 1. **Pages written to tmpfs are charged to the pod's memory cgroup.** A 14MiB process plus a 54MiB spool is 68MiB, over the 64Mi limit. The kernel can't evict tmpfs pages (they have nowhere else to live), so it kills the process.
-2. **An emptyDir lives as long as the pod, not the container.** When the container restarts, the ~50MiB of spool files are still in RAM and still charged to the pod. The new Python process needs a few MiB to start and immediately crosses the line. That's why restarts after the first die in the same second.
+2. **An emptyDir lives as long as the pod, not the container.** When the container restarts, the ~50MiB of spool files are still in RAM and still charged to the pod. The new Python process needs a few MiB to start and goes over the limit immediately, which is why restarts after the first die in the same second.
 </details>
 
 ## Fix it
 
-Put the spool back on disk. It's still an `emptyDir` (scratch space that's wiped with the pod), but disk-backed, with a `sizeLimit` so a runaway spool gets the pod evicted instead of filling the node (see M09). The memory limit stays at 64Mi.
+Put the spool back on disk. It's still an `emptyDir` (scratch space that's wiped with the pod), but it's disk-backed and has a `sizeLimit`, so a runaway spool gets the pod evicted instead of filling the node (see M09). The memory limit stays at 64Mi.
 
 ```bash
 kubectl apply -f practice/medium/m12-tmpfs-emptydir/fixed.yaml
@@ -126,17 +126,17 @@ NAME                                 CPU(cores)   MEMORY(bytes)
 statement-spooler-74869fb494-57k76   2m           9Mi
 ```
 
-The spool settles at 80MiB (40 files × 2MiB), **more than the whole memory limit**, and nothing dies. Writes to disk still go through the page cache (`file` above), and that's charged to the cgroup too, but page cache is reclaimable: the kernel flushes it to disk and frees it when the cgroup nears its limit. `kubectl top` reports the **working set**, which excludes inactive cache, so it reads 9Mi.
+The spool settles at 80MiB (40 files × 2MiB), which is more than the whole memory limit, and nothing dies. Writes to disk still go through the page cache (`file` above), and that's charged to the cgroup too, but page cache is reclaimable: the kernel flushes it to disk and frees it when the cgroup nears its limit. `kubectl top` reports the working set, which excludes inactive cache, so it reads 9Mi.
 
-> `df -h /spool` on a disk-backed emptyDir shows the node's disk (busybox may label it with another mount on the same device, such as `/app`). That's expected: a disk emptyDir is a directory on the node's filesystem.
+> `df -h /spool` on a disk-backed emptyDir shows the node's disk (busybox may label it with another mount on the same device, such as `/app`). That's expected, since a disk emptyDir is just a directory on the node's filesystem.
 
-If you really need tmpfs speed, keep `medium: Memory` and **budget for it**: memory limit = process peak + maximum spool size + headroom (here 14 + 80 + ~30 → 128Mi), and set `sizeLimit` on the emptyDir so the spool can't exceed what you budgeted.
+If you really need tmpfs speed, keep `medium: Memory` and budget for it. Set the memory limit to process peak + maximum spool size + headroom (here 14 + 80 + ~30 → 128Mi), and set `sizeLimit` on the emptyDir so the spool can't exceed what you budgeted.
 </details>
 
 ## Takeaways
 
-- **`emptyDir.medium: Memory` is RAM, charged to the pod's memory limit.** Your process profile won't show it; `memory.stat` shows it as `shmem`.
-- tmpfs pages can't be reclaimed, so filling a RAM disk past the limit ends in OOMKilled, exactly like a heap leak.
+- `emptyDir.medium: Memory` is RAM, and it's charged to the pod's memory limit. It won't show up in your process profile, but `memory.stat` shows it as `shmem`.
+- tmpfs pages can't be reclaimed, so filling a RAM disk past the limit ends in OOMKilled, just like a heap leak.
 - emptyDir outlives container restarts. A full tmpfs makes every restart die instantly, which looks like a crash at startup.
 - Disk-backed page cache is charged too, but it's reclaimable, so it doesn't cause OOM kills. That's the difference between `file` and `shmem`.
 - `kubectl top` lags and shows working set. For fast-moving memory, read `/sys/fs/cgroup/memory.current` and `memory.stat` from inside the container.

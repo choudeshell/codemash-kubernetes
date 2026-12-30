@@ -6,9 +6,9 @@
 
 ## The story
 
-The tariff service follows twelve-factor habits: config from the environment, with sensible defaults. Its listen port comes from `TARIFF_PORT`, default `8080`. The manifest doesn't set it, because the default is right. It ran for weeks in the dev namespace under the name `tariff-svc`.
+The tariff service follows twelve-factor habits, taking its config from the environment with sensible defaults. Its listen port comes from `TARIFF_PORT`, default `8080`. The manifest doesn't set it, because the default is right. It ran for weeks in the dev namespace under the name `tariff-svc`.
 
-For production the platform team tidied up the names: the Deployment and Service are now both called `tariff`. The first production pod crash-loops, complaining that its port is `tcp://10.43.45.44:80`. Nobody wrote that string anywhere. `grep -r tcp:// .` in the repo finds nothing.
+For production the platform team tidied up the names, so the Deployment and Service are now both called `tariff`. The first production pod crash-loops, complaining that its port is `tcp://10.43.45.44:80`. Nobody wrote that string anywhere, and `grep -r tcp:// .` in the repo finds nothing.
 
 ## Break it
 
@@ -25,7 +25,7 @@ kubectl -n practice-m20 describe pod -l app=tariff                  # Last State
 kubectl -n practice-m20 get deploy tariff -o jsonpath='{.spec.template.spec.containers[0].env}'
 ```
 
-The crashing container dies too fast to `exec` into. Any **other** pod in the namespace will show you what Kubernetes injects:
+The crashing container dies too fast to `exec` into, but any other pod in the namespace will show you what Kubernetes injects:
 
 ```bash
 kubectl -n practice-m20 run envcheck --image=busybox:1.36 --restart=Never -- sleep 3600
@@ -53,7 +53,7 @@ ValueError: invalid literal for int() with base 10: 'tcp://10.43.45.44:80'
       Exit Code:    1
 ```
 
-`describe` shows `Environment: <none>` and the Deployment's `env` is empty. The variable isn't in the spec. It's in every container anyway:
+`describe` shows `Environment: <none>` and the Deployment's `env` is empty. The variable isn't in the spec, but it's in every container anyway:
 
 ```
 TARIFF_SERVICE_HOST=10.43.45.44
@@ -65,16 +65,16 @@ TARIFF_PORT_80_TCP_PROTO=tcp
 TARIFF_SERVICE_PORT=80
 ```
 
-`10.43.45.44` is the `tariff` Service's ClusterIP. For **every Service in the namespace**, the kubelet injects variables into every container that starts after the Service exists: `<NAME>_SERVICE_HOST`, `<NAME>_SERVICE_PORT`, and a set of Docker-links-compatible ones, including **`<NAME>_PORT=tcp://<ip>:<port>`**. The name is the Service name uppercased with dashes turned into underscores. A Service called `tariff` and an app setting called `TARIFF_PORT` were always going to collide. Under its old name, `tariff-svc`, the injected variable was `TARIFF_SVC_PORT`, so nothing broke in dev.
+`10.43.45.44` is the `tariff` Service's ClusterIP. For every Service in the namespace, the kubelet injects variables into every container that starts after the Service exists: `<NAME>_SERVICE_HOST`, `<NAME>_SERVICE_PORT`, and a set of Docker-links-compatible ones, including `<NAME>_PORT=tcp://<ip>:<port>`. The name is the Service name uppercased with dashes turned into underscores, so a Service called `tariff` collides with an app setting called `TARIFF_PORT`. Under its old name, `tariff-svc`, the injected variable was `TARIFF_SVC_PORT`, so nothing broke in dev.
 
-Why `describe` doesn't show them: they're added by the kubelet when the container starts, not stored in the pod spec. Only `printenv` inside a container shows them.
+`describe` doesn't show them because they're added by the kubelet when the container starts, not stored in the pod spec. You only see them by running `printenv` inside a container.
 
-This is the same mechanism behind a famous one: a Service named `redis` injects `REDIS_PORT=tcp://…`, which some Redis client libraries and images read as their port setting.
+There's a well-known version of this with Redis: a Service named `redis` injects `REDIS_PORT=tcp://…`, which some Redis client libraries and images read as their port setting.
 </details>
 
 ## Fix it
 
-Nothing in this namespace uses those variables. Pods find Services through DNS (`http://tariff/`). Turn them off for the pod:
+Nothing in this namespace uses those variables, since pods find Services through DNS (`http://tariff/`). You can turn them off for the pod:
 
 ```yaml
 spec:
@@ -107,21 +107,21 @@ KUBERNETES_SERVICE_PORT_HTTPS=443
 {"tariff":"COM-TOU-2026","peak_rate":0.187,"offpeak_rate":0.094}
 ```
 
-No `TARIFF_*` variables, so the default of 8080 applies. `KUBERNETES_SERVICE_HOST/PORT` are still there: they're always injected, because in-cluster client libraries use them to find the API server.
+There are no `TARIFF_*` variables, so the default of 8080 applies. `KUBERNETES_SERVICE_HOST/PORT` are still there. They're always injected, because in-cluster client libraries use them to find the API server.
 </details>
 
-Other valid fixes, and their trade-offs:
+There are other valid fixes, each with a trade-off:
 
 - **Set the variable explicitly** (`env: - name: TARIFF_PORT, value: "8080"`). Variables in the pod spec override the injected ones. That works, but the next variable that collides (`TARIFF_SERVICE_HOST`?) will surprise you again.
 - **Rename the app's setting** to something Kubernetes never generates, such as `TARIFF_LISTEN_PORT` or `LISTEN_PORT`. Avoid `<SERVICE>_PORT`, `<SERVICE>_SERVICE_HOST` and `<SERVICE>_SERVICE_PORT` patterns.
-- Renaming the Service also works, but it moves the trap rather than removing it.
+- Renaming the Service also works, but the same problem can come back under the new name.
 
 ## Takeaways
 
-- **Every Service in a namespace becomes environment variables in every new pod there**: `<SVC>_SERVICE_HOST`, `<SVC>_SERVICE_PORT`, and `<SVC>_PORT=tcp://<ip>:<port>` plus friends.
+- Every Service in a namespace becomes environment variables in every new pod there: `<SVC>_SERVICE_HOST`, `<SVC>_SERVICE_PORT`, and `<SVC>_PORT=tcp://<ip>:<port>`, plus a few more.
 - `describe pod` doesn't list them. Use `printenv` in the container, or in any sibling pod if the broken one won't stay up.
 - `enableServiceLinks: false` removes them for a pod. Unless something genuinely relies on them (very old apps written for Docker links), it's a safe default, and it also keeps environments small in namespaces with hundreds of Services.
-- Variables are only injected for Services that exist **when the container starts**. So a collision can appear only after a restart, or only in the environment where both names exist.
+- Variables are only injected for Services that exist when the container starts. So a collision can appear only after a restart, or only in the environment where both names exist.
 - Use DNS to find Services. The env vars are a legacy compatibility feature.
 
 ## Seen in the wild

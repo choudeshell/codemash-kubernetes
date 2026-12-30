@@ -4,7 +4,7 @@
 
 ## The story
 
-The inventory API worked fine on everyone's laptop. In the cluster it restarts every 25 seconds, forever. Between restarts, `kubectl get pods` even shows it `1/1 Running`. The developer swears the code is fine, and the developer is right. The app is healthy. Kubernetes keeps killing it because nobody told Kubernetes the app takes 45 seconds to start.
+The inventory API worked fine on everyone's laptop, but in the cluster it restarts every 25 seconds. Between restarts, `kubectl get pods` even shows it as `1/1 Running`. The developer says there's nothing wrong with the code, and they're right. The app takes 45 seconds to start, nobody told Kubernetes that, and so Kubernetes keeps killing it before it's ready.
 
 ## Break it
 
@@ -36,7 +36,7 @@ cache warm 33%
 cache warm 44%
 ```
 
-No stack trace and no error. It just stops. **A log that ends mid-sentence means something outside the process killed it.** That's either the kubelet (probe) or the kernel (OOM, see Lab 04).
+There's no stack trace or error; the log just stops. When a log cuts off like that, it usually means something outside the process killed it, either the kubelet (because of a probe) or the kernel (OOM, see Lab 04).
 
 `describe` shows:
 
@@ -49,11 +49,11 @@ Events:
   Normal   Killing    Container api failed liveness probe, will be restarted
 ```
 
-Exit code **137 = 128 + 9 (SIGKILL)**. Why SIGKILL and not a clean SIGTERM exit? The kubelet *does* send SIGTERM first. But Python is **PID 1** in the container, and PID 1 gets no default signal handlers, so SIGTERM is ignored. After `terminationGracePeriodSeconds` (5 here, 30 by default) the kubelet sends SIGKILL. The `Killing` event tells you who pulled the trigger.
+Exit code 137 is 128 + 9, which is SIGKILL. You might expect a clean SIGTERM exit instead, and the kubelet does send SIGTERM first. But Python is PID 1 in this container, and PID 1 gets no default signal handlers, so the SIGTERM is ignored. After `terminationGracePeriodSeconds` (5 here, 30 by default), the kubelet sends SIGKILL. The `Killing` event confirms it was the kubelet, and why.
 
-> Bonus finding: this is also why some of your pods take 30 seconds to stop during every deploy. Add a SIGTERM handler or use an init like `tini`.
+> This is also a common reason for pods taking 30 seconds to stop during a deploy. You can fix it by adding a SIGTERM handler or using an init like `tini`.
 
-> `connection refused` means nothing is listening yet. `context deadline exceeded` / `timeout` means something is listening but slow. Those are different problems.
+> `connection refused` means nothing is listening yet. `context deadline exceeded` / `timeout` means something is listening but responding too slowly. Those two problems have different causes.
 </details>
 
 ## Fix it
@@ -65,11 +65,11 @@ kubectl get pods -l app=inventory-api -w        # 0/1 Running for ~45s, then 1/1
 
 ## Takeaways
 
-- **Liveness answers "should I kill this?"**, not "is this ready?". A wrong answer is fatal.
-- Slow starters get a **startupProbe**. Liveness and readiness don't run until it passes.
-- Never point liveness at something that checks dependencies (DB, downstream APIs). If the DB blips, you restart every pod at once.
-- `timeoutSeconds` defaults to **1 second**. A GC pause or a busy event loop under load can fail that, and you get a restart storm right when traffic peaks.
-- `logs --previous` is the only way to see what the dead container said.
+- A liveness probe answers "should I kill this container?", not "is it ready?". If it gets that wrong, a healthy app gets killed.
+- Give slow-starting apps a `startupProbe`. Liveness and readiness don't run until it passes.
+- Never point liveness at an endpoint that checks dependencies like a database or a downstream API. One database blip would restart every pod at once.
+- `timeoutSeconds` defaults to 1 second. A GC pause or a busy event loop can miss that under load, which gives you a wave of restarts right when traffic peaks.
+- Use `logs --previous` to see what the container logged before it was killed. Plain `logs` only shows the current one.
 
 ## Clean up
 
