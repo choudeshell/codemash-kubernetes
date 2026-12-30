@@ -1,23 +1,23 @@
 # Kubernetes: The Hard Parts, Learned the Easy Way
 
-**Come in able to deploy. Leave able to diagnose.**
+This is the repo for a four-hour, hands-on workshop about debugging Kubernetes.
 
-Most people who use Kubernetes can't debug it. They can deploy to it, because somebody else wrote the manifests and the pipeline works. Then one day a pod goes `Pending` and stays there, and the whole team is lost.
+Plenty of people deploy to Kubernetes every day without ever having to debug it. Somebody else wrote the manifests, the pipeline works, and life is good until a pod goes `Pending` and nobody on the team knows where to look.
 
-So we spend four hours breaking a cluster on purpose. A pod that won't schedule. A probe that kills a healthy service. A ConfigMap change that does nothing. A process the kernel kills without a word. A rollout stuck at 1 of 3. DNS that looks like an app bug. I've hit every one of these in production, and every one of them is boring once you know what it looks like. None of them are obvious the first time.
+The way to get better at that is practice, so we'll spend the workshop breaking a cluster on purpose and working out what happened. We'll look at pods that won't schedule, probes that kill healthy services, ConfigMap changes that don't seem to do anything, stuck rollouts, and DNS problems that look like app bugs. I've run into all of these in production. They're confusing the first time, but pretty easy to spot once you've seen them.
 
 *CodeMash 2026 PreCompiler · DevOps · Intermediate · 4 hours*
 
 ## What you'll leave with
 
-- A repeatable first five minutes for any misbehaving cluster
-- Real comfort with `kubectl describe`, `kubectl get events`, and `kubectl logs --previous`
-- A set of failure signatures you'll recognize the next time you see them
-- This repo: [11 labs](labs/), [72 practice exercises](practice/), and the scripts to run them again with your team
+- A routine for the first five minutes of any cluster problem
+- Practice with `kubectl describe`, `kubectl get events`, and `kubectl logs --previous`
+- A feel for what the common failures look like, so you recognize them next time
+- This repo: [11 labs](labs/), [72 practice exercises](practice/), and scripts so you can run them again with your team
 
 ## Setup
 
-**Do this before you show up.** Conference wifi plus sixty people pulling images at once is its own failure mode, and it's not one of ours. Give it 20 minutes. You're done when `kubectl get nodes` shows three `Ready` nodes.
+**Please do this before the workshop.** Conference wifi won't hold up well with a whole room pulling container images at once. Set aside about 20 minutes. You're done when `kubectl get nodes` shows three `Ready` nodes.
 
 ### What you need
 
@@ -28,7 +28,7 @@ So we spend four hours breaking a cluster on purpose. A pod that won't schedule.
 | kubectl | v1.32 or newer | Talks to the cluster |
 | git | anything | Gets you this repo |
 
-4 GB of RAM free for Docker and about 3 GB of disk. Apple Silicon and x86 both work.
+You'll also need 4 GB of RAM free for Docker and about 3 GB of disk. Apple Silicon and x86 both work.
 
 ### macOS
 
@@ -40,7 +40,7 @@ k3d version                          # v5.9.0 or newer
 
 ### Windows
 
-Pick one and stick with it all day.
+You can use PowerShell or WSL2. Pick one and use it for the whole workshop.
 
 **PowerShell (easiest):**
 
@@ -67,8 +67,8 @@ docker info                                                                  # h
 ### Build the cluster
 
 ```bash
-git clone https://github.com/choudeshell/codemash_2026_wip.git
-cd codemash_2026_wip/kubernetes
+git clone https://github.com/choudeshell/codemash-kubernetes.git
+cd codemash-kubernetes
 ./setup/setup.sh                     # Windows: .\setup\setup.ps1
 ```
 
@@ -94,7 +94,7 @@ Stop it until the workshop with `k3d cluster stop hardparts`. Start it again wit
 
 ### bash and PowerShell
 
-Every `kubectl` command in the labs is the same in both. Only the glue changes.
+Every `kubectl` command in the labs is the same in both. The differences are in the scripts and the shell syntax around them:
 
 | bash | PowerShell |
 |---|---|
@@ -106,7 +106,7 @@ Every `kubectl` command in the labs is the same in both. Only the glue changes.
 
 ## The labs
 
-Each lab is 15 minutes of hands-on time. Every one has a README with the story, what to run, what you should find (real output from a real cluster), the fix, and what to take away.
+Plan on about 15 minutes per lab. Each one has a README that sets up the problem, tells you what to run, and shows the output you should see (copied from a real cluster), followed by the fix and a few takeaways.
 
 | Lab | What breaks | What it looks like |
 |---|---|---|
@@ -141,35 +141,35 @@ Run `./setup/reset.sh` between labs if things get messy.
 
 ## The first five minutes
 
-When something's wrong, do this before you touch anything. All of it is read-only. You can't make it worse.
+When something's wrong, go through these steps before you change anything. They're all read-only, so you can't make things worse.
 
-1. **Nodes.** `kubectl get nodes` and `kubectl top nodes`. If a node is sick, everything else is a symptom.
-2. **What's unhappy.** `kubectl get pods -A`. Read `READY`, `STATUS`, and `RESTARTS` together. `Running` by itself means nothing.
-3. **What the cluster's been saying.** `kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp`
-4. **Describe it.** `kubectl describe pod <pod>`. Read it from the bottom up. Events first, then Last State and the exit code.
-5. **Its last words.** `kubectl logs <pod> --previous`
+1. **Nodes.** `kubectl get nodes` and `kubectl top nodes`. If a node is unhealthy, start there, because it's probably causing the other problems you're seeing.
+2. **Pods.** `kubectl get pods -A`. Read `READY`, `STATUS`, and `RESTARTS` together. A pod can say `Running` and still be broken.
+3. **Warnings.** `kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp`
+4. **Details.** `kubectl describe pod <pod>`. Start at the bottom with the events, then work up to Last State and the exit code.
+5. **Logs.** `kubectl logs <pod> --previous` shows what the container logged before it last died.
 
-Or run all five at once: `./scripts/first-five.sh -n <namespace>` (Windows: `.\scripts\first-five.ps1 -Namespace <namespace>`).
+There's also a script that does all five: `./scripts/first-five.sh -n <namespace>` (Windows: `.\scripts\first-five.ps1 -Namespace <namespace>`).
 
-Don't delete the pod to see if that helps. The new one fails the same way, and you just threw away its `--previous` logs.
+Try not to delete the pod just to see if that helps. The replacement will usually fail the same way, and you'll have lost the `--previous` logs from the original.
 
 ## Failure signatures
 
 | STATUS | What it means | Look at |
 |---|---|---|
-| `Pending` | The scheduler said no | `describe` → Events |
+| `Pending` | The scheduler can't place it on a node | `describe` → Events |
 | `ContainerCreating` (stuck) | Volumes or networking aren't ready | `describe` → Events (`FailedMount`) |
 | `ImagePullBackOff` | Can't get the image | `describe` → Events |
 | `CreateContainerConfigError` | A Secret, ConfigMap, or key is missing | `describe` → Events |
 | `Init:0/1` | An init container hasn't finished | `logs <pod> -c <init-container>` |
 | `CrashLoopBackOff` | It started and died, more than once | `describe` → Last State, then `logs --previous` |
 | `Running`, `0/1` | Started, never got Ready | `describe` → Events (`Unhealthy`) |
-| `Running`, `1/1`, wrong behavior | It's fine. Its inputs aren't. | Config, DNS, endpoints |
+| `Running`, `1/1`, wrong behavior | The pod is healthy, so the problem is probably something it depends on | Config, DNS, endpoints |
 | Deployment `0/N`, no pods | The ReplicaSet can't create them | `describe rs` (quota, ServiceAccount, PodSecurity) |
 
 | Exit code | Meaning |
 |---|---|
-| `1`, `2` | The app quit on purpose. It probably told you why. Read the logs. |
+| `1`, `2` | The app exited with an error. The logs will probably say why. |
 | `128` | It never started. Bad command or binary. Logs are empty. |
 | `137` + `OOMKilled` | The kernel killed it at the memory limit. |
 | `137` + `Error` | Something sent SIGKILL. Usually a liveness probe. |
@@ -177,11 +177,11 @@ Don't delete the pod to see if that helps. The new one fails the same way, and y
 
 | Error text | Meaning |
 |---|---|
-| `bad address`, `no such host`, `NXDOMAIN` | DNS. The name doesn't exist from where the caller is standing. |
-| `connection refused` | Got to the IP, nothing was listening. No endpoints, wrong port, app not up yet. |
-| `i/o timeout`, `context deadline exceeded` | Packets went nowhere, or the app is too slow. |
-| `Insufficient cpu` / `Insufficient memory` | Requests don't fit. Has nothing to do with actual usage. |
-| `untolerated taint` | The node is reserved and the pod isn't invited. |
+| `bad address`, `no such host`, `NXDOMAIN` | DNS. The name doesn't resolve from the caller's namespace. |
+| `connection refused` | It reached the IP but nothing was listening. Check for missing endpoints, a wrong port, or an app that isn't up yet. |
+| `i/o timeout`, `context deadline exceeded` | Packets are being dropped, or the app is too slow to answer. |
+| `Insufficient cpu` / `Insufficient memory` | The pod's requests don't fit on a node. This is based on requests, not actual usage. |
+| `untolerated taint` | The node has a taint that the pod doesn't tolerate. |
 
 ## What's in here
 
@@ -194,11 +194,11 @@ practice/
 scripts/
   first-five.sh|.ps1    the first five minutes, as a script
   practice.sh|.ps1      deploy a random practice scenario
-slides/             the deck (.pptx), built from build-deck.js
+slides/             the deck (.pptx)
 ```
 
 The labs only use three small public images, `ghcr.io/stefanprodan/podinfo:6.7.1`, `python:3.12-alpine`, and `busybox:1.36`. Setup loads them into the cluster so everything works offline.
 
 ## Run it again with your team
 
-Pick one lab or practice exercise per sprint retro. Read the story out loud, everybody guesses what `get pods` will show, investigate with only the three commands, and have the person who's debugged the fewest clusters drive. [practice/README.md](practice/README.md) has the details.
+These work well as a short team exercise, maybe one per sprint retro. Read the story out loud and have everyone guess what `get pods` will show. Then investigate together using only `describe`, `get events`, and `logs --previous`, with whoever has the least debugging experience at the keyboard. There's more on this in [practice/README.md](practice/README.md).
