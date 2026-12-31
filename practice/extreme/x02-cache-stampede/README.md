@@ -122,6 +122,8 @@ catalog[btvvg]  rps= 16.4  hit= 14.8  miss=  0.0  ...  db_calls= 0.0/s  errors= 
 
 **Why the pods stay in lockstep.** They started together, so they loaded their caches together, and those caches expire together. The stampede then puts them back in sync, because every pod's refill lands when the shared, overloaded database finishes, which is the same moment for everyone. That's also why the period is TTL + refill time (30s + ~6s = 36s) rather than 30s.
 
+This only holds for pods whose refills overlap. After a fresh `apply`, the pods can start a few seconds apart, and in some runs one pod drifted away from the other two, giving a herd of 8 and a herd of 16 instead of one of 24. If you see that, trigger 2 lines them all up again.
+
 **Trigger 2, `delete pod` (everyone cold at once):** this looks the same as a TTL expiry, because a new pod's cache is empty and it gets traffic immediately:
 
 ```

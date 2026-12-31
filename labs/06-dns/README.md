@@ -64,7 +64,7 @@ You'll now get a different error, which is progress.
 kubectl -n inventory get svc stock -o wide                        # look at SELECTOR
 kubectl -n inventory get endpointslices -l kubernetes.io/service-name=stock
 kubectl -n inventory get pods --show-labels
-kubectl -n inventory describe svc stock                           # Endpoints: <none>
+kubectl -n inventory describe svc stock                           # Endpoints: empty (older kubectl prints <none>)
 ```
 
 <details>
@@ -109,7 +109,7 @@ If one name fails, the problem is with that name (wrong namespace, typo, missing
 
 - Take the error text literally. `bad address` or `no such host` is DNS. `connection refused` means the connection was actively turned away (no endpoints, wrong port). `timeout` means packets are going nowhere (NetworkPolicy, wrong IP, dead node).
 - Calls to another namespace need `<svc>.<ns>`. Short names only work inside the same namespace.
-- `Endpoints: <none>` means either the selector doesn't match or no pods are Ready. EndpointSlices tell you which: no addresses is a selector problem, and addresses marked `ready: false` is a readiness problem.
+- An empty `Endpoints:` line (`<none>` in older kubectl) means either the selector doesn't match or no pods are Ready. EndpointSlices tell you which: no addresses is a selector problem, and addresses marked `ready: false` is a readiness problem.
 - Debug from inside the cluster: `kubectl exec` into the caller, or run `kubectl run tmp --rm -it --image=busybox:1.36 -- sh`.
 
 ## Clean up

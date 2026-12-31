@@ -65,6 +65,7 @@ The quick fix, and the one you'd reach for at 2am, is to restart the pods:
 
 ```bash
 kubectl rollout restart deploy/pricing-api
+kubectl rollout status deploy/pricing-api
 ./labs/03-configmap/check.sh
 ```
 

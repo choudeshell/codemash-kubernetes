@@ -82,7 +82,7 @@ envFrom:
 With that one line (tested with the broken manifest), the pod starts right away, but it logs:
 
 ```
-polling  every s
+polling every s
 ```
 
 `optional: true` is right for config that really is optional, such as feature flags with sane defaults in code. For a required setting, it swaps an obvious failure for an app that's quietly wrong, so it's better to let the pod fail to start.

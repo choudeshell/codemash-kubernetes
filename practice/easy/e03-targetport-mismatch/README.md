@@ -126,7 +126,7 @@ tariff-api-cx96s   IPv4          9898    10.42.0.62,10.42.0.61   82s
 02:23:03 OK tariffs loaded: { "status": "OK" }
 ```
 
-(Applying the fix also restarts `invoice-calc`, so give it a few seconds before you read its logs.)
+(`invoice-calc` retries every 3 seconds, so give it a few seconds before you read its logs.)
 
 The fix uses `targetPort: http`, which is the **name** of the container port. If the app moves to another port later, you only change the Deployment and the Service keeps working.
 

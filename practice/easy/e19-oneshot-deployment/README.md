@@ -19,7 +19,7 @@ kubectl get pods -n practice-e19 -w          # Ctrl-C after a minute
 
 ```bash
 kubectl describe pod -n practice-e19 -l app=monthly-rollup        # State, Last State, Exit Code, Events
-kubectl logs -n practice-e19 deploy/monthly-rollup --previous
+kubectl logs -n practice-e19 deploy/monthly-rollup
 kubectl get deploy monthly-rollup -n practice-e19 -o jsonpath='{.spec.template.spec.restartPolicy}'
 ```
 

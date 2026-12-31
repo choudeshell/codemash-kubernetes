@@ -75,7 +75,7 @@ usage-api-7677c8668b-f59v4   BestEffort   <none>
 ```
 namespace/practice-e12 unchanged (server dry run)
 Warning: unknown field "spec.template.spec.containers[0].env[1].resources"
-deployment.apps/usage-api created (server dry run)
+deployment.apps/usage-api configured (server dry run)
 ```
 
 A `Warning:` line from the API server here means part of your YAML was ignored, so don't scroll past it.

@@ -37,11 +37,11 @@ These 25 scenarios aren't in the labs, but the signatures will look familiar. Ev
 | 22 | `audit-log` | `CrashLoopBackOff`, exit 1 | `logs --previous`: `PermissionError: [Errno 13] Permission denied: '/var/log/audit'` | Runs as UID 1000 but writes to a root-owned path | Mount an `emptyDir` at `/var/log/audit` | 03/04 |
 | 23 | `fx-rates` | `1/1 Running`, **restarts climbing** | Events: `Liveness probe failed: dial tcp ...:8080: connect: connection refused` | Liveness `tcpSocket` on 8080; app listens on 9898 | `port: 9898` | 02 |
 | 24 | `ledger-sync` (CronJob) | No Jobs ever, nothing failing | `get cronjob` → `SUSPEND True`, `LAST SCHEDULE <none>` | CronJob was suspended | `kubectl patch cronjob ledger-sync -p '{"spec":{"suspend":false}}'` | 03 (nothing failed) |
-| 25 | `customer-portal` | Deployment `0/2`, **no pods exist** | `describe rs`: `error looking up service account workshop/customer-portal: serviceaccount "customer-portal" not found` | ServiceAccount missing | Create the ServiceAccount | 19 (the ReplicaSet holds the error) |
+| 25 | `customer-portal` | Deployment `0/2`, **no pods exist** | `describe rs`: `error looking up service account workshop/customer-portal: serviceaccount "customer-portal" not found` | ServiceAccount missing | Create the ServiceAccount, then `kubectl rollout restart deploy/customer-portal` (the ReplicaSet does retry by itself, but it waits longer each time) | 19 (the ReplicaSet holds the error) |
 
 ## Debrief: the patterns that matter
 
-- **Use the exit code to sort out restart loops.** With `1` or `2`, the app told you why in its logs (#3, #14, #22). `137 + OOMKilled` is the kernel (#8), and `137 + Error` is a probe (#7, #23). `128` means the container never started (#13).
+- **Use the exit code to sort out restart loops.** With `1` or `2`, the app told you why in its logs (#3, #14, #22). `137 + OOMKilled` is the kernel (#8), and `137 + Error` is often a probe (Lab 02). Probe kills don't always look like that, though: the app in #7 and #23 shuts down cleanly on SIGTERM, so you'll see `Completed` and exit `0`. The `Killing` event tells you it was the probe. `128` means the container never started (#13).
 - **If there are no pods at all, look one level up.** When a Deployment shows `0/N` and `get pods` is empty, the error is on the **ReplicaSet** (#19, #25): `kubectl describe rs -l app=<name>`.
 - **Running, Ready, and healthy are three different things.** #4 and #15 are `Running` with `0/1`. #23 is `1/1 Running` but keeps restarting. #9 and #21 look completely green and are still broken.
 - **Something can be wrong without any errors.** #18 and #24 don't show a single error, because someone turned them off. Check annotations and the `SUSPEND` column.

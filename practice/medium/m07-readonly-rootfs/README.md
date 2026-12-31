@@ -21,7 +21,7 @@ kubectl -n practice-m07 get pods -w              # Error -> CrashLoopBackOff, Ct
 
 ```bash
 kubectl -n practice-m07 describe pod -l app=invoice-renderer          # Last State: Reason? Exit Code?
-kubectl -n practice-m07 logs deploy/invoice-renderer --previous
+kubectl -n practice-m07 logs deploy/invoice-renderer --previous      # "unable to retrieve container logs"? Try again after the next restart
 kubectl -n practice-m07 get deploy invoice-renderer -o jsonpath='{.spec.template.spec.securityContext}'
 kubectl -n practice-m07 get deploy invoice-renderer -o jsonpath='{.spec.template.spec.containers[0].securityContext}'
 kubectl -n practice-m07 get deploy invoice-renderer -o jsonpath='{.spec.template.spec.containers[0].volumeMounts}'

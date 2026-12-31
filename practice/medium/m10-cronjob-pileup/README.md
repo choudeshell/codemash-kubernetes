@@ -103,9 +103,12 @@ The batch job keeps winning that race, so the API deploy never gets its memory.
 ```bash
 kubectl apply -f practice/medium/m10-cronjob-pileup/fixed.yaml
 kubectl -n practice-m10 delete jobs --all                  # Forbid doesn't stop runs that are already going
-kubectl -n practice-m10 rollout status deploy/invoice-api  # may take ~30-60s: the ReplicaSet controller is in backoff
+kubectl -n practice-m10 rollout restart deploy/invoice-api # skips the old ReplicaSet's retry backoff
+kubectl -n practice-m10 rollout status deploy/invoice-api
 kubectl -n practice-m10 describe quota
 ```
+
+The restart is there to save you a wait. The ReplicaSet controller doubles its delay after every failed create, so if you just freed the memory and waited, the next try could be as far off as the time you've already spent investigating. A new ReplicaSet starts with no backoff.
 
 Then watch a couple of schedule ticks:
 

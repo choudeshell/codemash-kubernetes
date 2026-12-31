@@ -86,7 +86,7 @@ At the same moment, `kubectl top` said `24Mi`, because metrics-server samples ev
       memory:  64Mi
 ```
 
-`logs --previous` gives `unable to retrieve container logs`, because the restarted container died before it wrote anything.
+`logs --previous` gives `unable to retrieve container logs`, or nothing at all, because the restarted container died before it wrote anything.
 
 Two things are going on here:
 

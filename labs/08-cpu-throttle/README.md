@@ -14,7 +14,7 @@ Now it restarts constantly, with no OOM kill and no exceptions in the logs. The 
 
 ```bash
 kubectl apply -f labs/08-cpu-throttle/broken.yaml
-kubectl -n lab-08 get pods -w            # first restart after ~50s; Ctrl-C after 2
+kubectl -n lab-08 get pods -w            # first restart after about a minute; Ctrl-C after 2
 ```
 
 ## Investigate
@@ -42,6 +42,8 @@ Events:
   Warning  Unhealthy  7s (x6 over 67s)  kubelet  Liveness probe failed: Get "http://10.42.0.44:8080/healthz": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
   Normal   Killing    7s (x2 over 57s)  kubelet  Container forecast failed liveness probe, will be restarted
 ```
+
+You may also see `Startup probe failed: ... connection refused`. That's only Python taking a while to start under the limit, and it stops once the app is listening.
 
 `137` + `Reason: Error` + a `Killing ... failed liveness probe` event means the kubelet killed it (Lab 02), not the kernel's OOM killer (Lab 04). The difference from Lab 02 is that the probe error is a timeout instead of `connection refused`, so something is listening but it's too slow to answer.
 
