@@ -64,6 +64,23 @@ curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | bash
 docker info                                                                  # has to work without sudo
 ```
 
+### Pre-pull the images
+
+**Do this at home, or anywhere with good wifi.** It's about 650 MB in total. With Docker running, paste this into bash or PowerShell:
+
+```bash
+docker pull rancher/k3s:v1.34.1-k3s1
+docker pull ghcr.io/k3d-io/k3d-proxy:5.9.0
+docker pull ghcr.io/k3d-io/k3d-tools:5.9.0
+docker pull ghcr.io/stefanprodan/podinfo:6.7.1
+docker pull python:3.12-alpine
+docker pull busybox:1.36
+```
+
+The first three build the cluster. The last three are what the labs and practice exercises run. If `k3d version` shows something newer than v5.9.0, use that number for the `k3d-proxy` and `k3d-tools` tags.
+
+Run `docker images` to check that all six are there. Then build the cluster while you're still on good wifi, because Kubernetes downloads a few system images of its own the first time it starts.
+
 ### Build the cluster
 
 ```bash
@@ -72,14 +89,14 @@ cd codemash-kubernetes
 ./setup/setup.sh                     # Windows: .\setup\setup.ps1
 ```
 
-That creates a k3d cluster called `hardparts` (one control plane, two workers, one of them tainted for Lab 01), loads the three images the labs use so you don't need the network later, and makes `workshop` your default namespace.
+That creates a k3d cluster called `hardparts` (one control plane, two workers, one of them tainted for Lab 01), copies the three lab images you just pulled onto its nodes so you don't need the network later, and makes `workshop` your default namespace.
 
 ```bash
 kubectl apply -f labs/00-baseline/
 kubectl rollout status deploy/web    # "successfully rolled out" means you're ready
 ```
 
-Stop it until the workshop with `k3d cluster stop hardparts`. Start it again with `k3d cluster start hardparts`.
+Stop it until the workshop with `k3d cluster stop hardparts`. Start it again with `k3d cluster start hardparts`. Don't delete it, or you'll have to download the system images again.
 
 ### When setup goes sideways
 
@@ -87,7 +104,7 @@ Stop it until the workshop with `k3d cluster stop hardparts`. Start it again wit
 |---|---|
 | `node ... is running=true in status=restarting` | k3d is too old for your Docker. Upgrade to v5.9.0+. |
 | `Cannot connect to the Docker daemon` | Start Docker. On Linux, make sure you're in the `docker` group. |
-| `WARN: preload failed` | Not fatal. Pods will pull images the first time. Re-run setup on better wifi. |
+| `WARN: preload failed` | Not fatal. Pods will pull images the first time. [Pre-pull the images](#pre-pull-the-images) on better wifi, then re-run setup. |
 | kubectl is talking to some other cluster | `kubectl config use-context k3d-hardparts` |
 | `kubectl top` says metrics aren't available | Give it a minute after the cluster starts. |
 | `x509` errors pulling images on a work laptop | Your company's proxy is in the way. Do setup at home or on a personal machine. |
